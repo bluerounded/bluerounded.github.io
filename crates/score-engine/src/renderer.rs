@@ -311,7 +311,7 @@ impl ScoreRenderer {
                 let has_start_repeat = ref_m.map(|m| m.has_start_repeat).unwrap_or(false);
                 let barline_type = ref_m.map(|m| m.barline_type).unwrap_or(BarlineType::Normal);
 
-                if m_idx == start_m || has_start_repeat {
+                if has_start_repeat || (m_idx == start_m && config.show_clef_divider) {
                     draw_barline(
                         &mut self.pixmap,
                         screen_x,
@@ -762,7 +762,7 @@ impl ScoreRenderer {
             let has_start_repeat = ref_m.map(|m| m.has_start_repeat).unwrap_or(false);
             let barline_type = ref_m.map(|m| m.barline_type).unwrap_or(BarlineType::Normal);
 
-            if m_idx == 0 || has_start_repeat {
+            if has_start_repeat || (m_idx == 0 && config.show_clef_divider) {
                 draw_barline(
                     &mut self.pixmap,
                     start_bar_x,
@@ -1248,14 +1248,16 @@ impl ScoreRenderer {
             }
         }
         // Subtle vertical divider at margin edge
-        draw_vline(
-            &mut self.pixmap,
-            content_left,
-            first_staff_top - sp * 1.4,
-            last_staff_bottom + sp * 1.4,
-            1.0,
-            theme.header_rule,
-        );
+        if config.show_clef_divider {
+            draw_vline(
+                &mut self.pixmap,
+                content_left,
+                first_staff_top - sp * 1.4,
+                last_staff_bottom + sp * 1.4,
+                1.0,
+                theme.header_rule,
+            );
+        }
 
         // Staff lines inside sticky margin starting right before clef
         let clef_line_left = if config.show_part_names {

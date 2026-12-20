@@ -22,6 +22,7 @@ export interface RenderConfig {
   show_active_highlight: boolean;
   show_progress_bar: boolean;
   show_dynamics: boolean;
+  show_clef_divider: boolean;
 }
 
 export interface PartSummary {
@@ -133,4 +134,5 @@ export const DEFAULT_CONFIG: RenderConfig = {
   show_active_highlight: true,
   show_progress_bar: true,
   show_dynamics: true,
+  show_clef_divider: false,
 };

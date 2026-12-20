@@ -283,6 +283,7 @@ pub struct RenderConfig {
     pub show_active_highlight: bool,
     pub show_progress_bar: bool,
     pub show_dynamics: bool,
+    pub show_clef_divider: bool,
 }
 
 impl Default for RenderConfig {
@@ -303,6 +304,7 @@ impl Default for RenderConfig {
             show_active_highlight: true,
             show_progress_bar: true,
             show_dynamics: true,
+            show_clef_divider: false,
         }
     }
 }

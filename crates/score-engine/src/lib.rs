@@ -856,4 +856,51 @@ mod tests {
         let p0_dark = engine.frame_bytes_slice().to_vec();
         assert_ne!(p0_a, p0_dark, "changing theme should update frame");
     }
+
+    #[test]
+    fn test_clef_divider_toggle() {
+        let p = std::path::Path::new("../../public/samples/nocturne-piano.mscz");
+        if !p.exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let mut engine = ScoreEngine::new();
+        engine.load_score(&bytes).expect("nocturne load failed");
+
+        for mode in ["Page", "Scroll"] {
+            let make_cfg = |show_divider: bool| {
+                serde_json::json!({
+                    "width": 1280, "height": 720,
+                    "theme": "ConcertIvory",
+                    "display_mode": mode,
+                    "measures_per_screen": 4,
+                    "staff_scale": 1.0,
+                    "measure_spacing": 1.0,
+                    "playhead_ratio": 0.28,
+                    "tempo_multiplier": 1.0,
+                    "show_header": true,
+                    "show_part_names": true,
+                    "show_measure_numbers": true,
+                    "show_active_highlight": true,
+                    "show_progress_bar": true,
+                    "show_dynamics": true,
+                    "show_clef_divider": show_divider
+                })
+                .to_string()
+            };
+
+            engine.set_config(&make_cfg(false)).unwrap();
+            engine.render_frame(0.5);
+            let without_bar = engine.frame_bytes_slice().to_vec();
+
+            engine.set_config(&make_cfg(true)).unwrap();
+            engine.render_frame(0.5);
+            let with_bar = engine.frame_bytes_slice().to_vec();
+
+            assert_ne!(
+                without_bar, with_bar,
+                "show_clef_divider toggle should change pixels in {mode} mode"
+            );
+        }
+    }
 }

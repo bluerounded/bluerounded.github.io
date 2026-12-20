@@ -642,6 +642,7 @@ function wireEvents(): void {
   bindToggle('toggle-highlight', (c) => (config.show_active_highlight = c));
   bindToggle('toggle-progress', (c) => (config.show_progress_bar = c));
   bindToggle('toggle-dynamics', (c) => (config.show_dynamics = c));
+  bindToggle('toggle-clef-divider', (c) => (config.show_clef_divider = c));
 
   exportOpenBtn.addEventListener('click', () => void openExportModal());
 }
