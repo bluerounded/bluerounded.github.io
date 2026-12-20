@@ -437,4 +437,84 @@ mod tests {
             assert!(meta.duration_seconds > 10.0, "{file} duration");
         }
     }
+
+    #[test]
+    fn test_continuous_scroll_no_measure_jump() {
+        for file in ["chamber-trio.mscz", "nocturne-piano.mscz"] {
+            let p = std::path::Path::new("../../public/samples").join(file);
+            if !p.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&p).unwrap();
+            let mut engine = ScoreEngine::new();
+            engine.load_score(&bytes).expect(file);
+            let layout = engine.layout.as_ref().unwrap();
+            let score = engine.score.as_ref().unwrap();
+
+            // 1. Check zero discontinuity at every measure boundary m -> m+1
+            for m in 1..layout.measure_start_tick.len() {
+                let start = layout.measure_start_tick[m] as f64;
+                let x_before = layout.x_for_tick_f64(start - 0.05);
+                let x_at = layout.x_for_tick_f64(start);
+                assert!(
+                    (x_at - x_before).abs() < 0.5,
+                    "{file} measure {m} jump: {x_before} -> {x_at}"
+                );
+            }
+
+            // 2. Check strict monotonic increase across 400 time samples
+            let dur = engine.get_duration_seconds();
+            let mut prev_x = -1.0f32;
+            for i in 0..400 {
+                let t = dur * (i as f64 / 400.0);
+                let tf = layout.sec_to_tick_f64(t, 1.0);
+                let x = layout.x_for_tick_f64(tf);
+                assert!(x > prev_x, "{file} non-monotonic scroll at t={t}: {prev_x} -> {x}");
+                prev_x = x;
+            }
+
+            // 3. Check chords stay strictly left of their measure's right barline
+            for staff in &score.staves {
+                for (m_idx, measure) in staff.measures.iter().enumerate() {
+                    let right_bar = layout.measure_x[m_idx] + layout.measure_w[m_idx];
+                    for ev in &measure.events {
+                        if let crate::model::StaffEvent::Chord { tick, .. } = ev {
+                            let cx = layout.x_for_tick(*tick);
+                            assert!(
+                                cx < right_bar,
+                                "{file} staff {} m{} chord tick {tick} crossed barline ({cx} >= {right_bar})",
+                                staff.id,
+                                m_idx
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_leland_smufl_glyphs_rasterize() {
+        let mut cache = glyphs::GlyphCache::new();
+        for ch in [
+            '\u{E050}', // gClef
+            '\u{E062}', // fClef
+            '\u{E05C}', // cClef
+            '\u{E069}', // unpitchedPercussionClef1
+            '\u{E262}', // sharp
+            '\u{E260}', // flat
+            '\u{E261}', // natural
+            '\u{E4E5}', // quarter rest
+            '\u{E083}', // timeSig3
+            '\u{E084}', // timeSig4
+            '\u{E240}', // flag8thUp
+            '\u{E52D}', // mf
+        ] {
+            assert!(
+                cache.has_rasterized_music_glyph(ch, 48.0),
+                "Leland.otf failed to rasterize U+{:04X}",
+                ch as u32
+            );
+        }
+    }
 }

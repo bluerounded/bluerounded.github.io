@@ -46,6 +46,7 @@ pub struct ScoreLayout {
     pub measure_x: Vec<f32>,
     pub measure_w: Vec<f32>,
     pub measure_lead_pad: Vec<f32>,
+    pub measure_beat1_x: Vec<f32>,
     pub measure_start_tick: Vec<u32>,
     pub measure_duration_tick: Vec<u32>,
     pub total_width: f32,
@@ -150,6 +151,7 @@ impl ScoreLayout {
         let mut measure_x = Vec::with_capacity(measure_count);
         let mut measure_w = Vec::with_capacity(measure_count);
         let mut measure_lead_pad = Vec::with_capacity(measure_count);
+        let mut measure_beat1_x = Vec::with_capacity(measure_count);
         let mut measure_start_tick = Vec::with_capacity(measure_count);
         let mut measure_duration_tick = Vec::with_capacity(measure_count);
         let mut measure_key_sigs = Vec::with_capacity(measure_count);
@@ -194,15 +196,17 @@ impl ScoreLayout {
             } else {
                 0.0
             };
-            let lead_pad = staff_space * if has_ts { 4.2 } else { 1.6 } + ks_pad;
+            let lead_pad = staff_space * if has_ts { 4.2 } else { 1.4 } + ks_pad;
 
             let base_w = quarters * px_per_quarter;
-            let density_w = (max_events as f32) * staff_space * 2.45;
-            let mw = base_w.max(density_w).max(staff_space * 10.5) + lead_pad;
+            let density_w = (max_events as f32) * staff_space * 2.6;
+            let body_w = base_w.max(density_w).max(staff_space * 11.0);
+            let mw = body_w + lead_pad;
 
             measure_x.push(running_x);
             measure_w.push(mw);
             measure_lead_pad.push(lead_pad);
+            measure_beat1_x.push(running_x + lead_pad);
             measure_start_tick.push(start_tick);
             measure_duration_tick.push(dur_ticks);
             measure_key_sigs.push(cur_key);
@@ -250,6 +254,7 @@ impl ScoreLayout {
             measure_x,
             measure_w,
             measure_lead_pad,
+            measure_beat1_x,
             measure_start_tick,
             measure_duration_tick,
             total_width: running_x + staff_space * 4.0,
@@ -263,28 +268,36 @@ impl ScoreLayout {
     }
 
     pub fn x_for_tick(&self, tick: u32) -> f32 {
+        self.x_for_tick_f64(tick as f64)
+    }
+
+    /// Continuous piecewise-linear tick -> X mapping with zero discontinuity at measure boundaries.
+    pub fn x_for_tick_f64(&self, tick: f64) -> f32 {
         if self.measure_start_tick.is_empty() {
             return 0.0;
         }
-        // Binary search for measure containing `tick`
-        let idx = match self.measure_start_tick.binary_search(&tick) {
+        let key = tick.floor().max(0.0) as u32;
+        let idx = match self.measure_start_tick.binary_search(&key) {
             Ok(i) => i,
             Err(0) => 0,
             Err(i) => i - 1,
         };
         let start = self.measure_start_tick[idx];
         let dur = self.measure_duration_tick[idx].max(1);
-        let local_frac = ((tick as f64 - start as f64) / dur as f64).clamp(0.0, 1.0) as f32;
-        let pad_left = self.measure_lead_pad.get(idx).copied().unwrap_or(self.staff_space * 1.6);
-        let pad_right = self.staff_space * 1.25;
-        let inner_w = (self.measure_w[idx] - pad_left - pad_right).max(1.0);
-        self.measure_x[idx] + pad_left + local_frac * inner_w
+        let local_frac = ((tick - start as f64) / dur as f64).clamp(0.0, 1.0) as f32;
+        let x0 = self.measure_beat1_x[idx];
+        let x1 = if idx + 1 < self.measure_beat1_x.len() {
+            self.measure_beat1_x[idx + 1]
+        } else {
+            self.measure_x[idx] + self.measure_w[idx] - self.staff_space * 0.8
+        };
+        x0 + local_frac * (x1 - x0)
     }
 
-    pub fn sec_to_tick(&self, time_sec: f64, tempo_mult: f32) -> u32 {
-        let eff_sec = (time_sec.max(0.0)) * (tempo_mult.clamp(0.25, 3.0) as f64);
+    pub fn sec_to_tick_f64(&self, time_sec: f64, tempo_mult: f32) -> f64 {
+        let eff_sec = time_sec.max(0.0) * (tempo_mult.clamp(0.25, 3.0) as f64);
         if self.tempo_segments.is_empty() {
-            return (eff_sec * 2.0 * self.division as f64) as u32;
+            return eff_sec * 2.0 * self.division as f64;
         }
         let mut idx = 0usize;
         for (i, seg) in self.tempo_segments.iter().enumerate() {
@@ -297,7 +310,11 @@ impl ScoreLayout {
         let seg = &self.tempo_segments[idx];
         let dt_sec = (eff_sec - seg.start_sec).max(0.0);
         let dt_ticks = dt_sec * (seg.bpm / 60.0) * (self.division as f64);
-        seg.start_tick.saturating_add(dt_ticks.round() as u32)
+        seg.start_tick as f64 + dt_ticks
+    }
+
+    pub fn sec_to_tick(&self, time_sec: f64, tempo_mult: f32) -> u32 {
+        self.sec_to_tick_f64(time_sec, tempo_mult).round() as u32
     }
 
     pub fn tick_to_sec(&self, tick: u32, tempo_mult: f32) -> f64 {

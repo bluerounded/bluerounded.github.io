@@ -5,9 +5,8 @@ use tiny_skia::{
 };
 
 use crate::glyphs::{
-    draw_accidental, draw_active_halo, draw_bass_clef, draw_beam, draw_brace, draw_c_clef,
-    draw_flags, draw_notehead_cross, draw_notehead_filled, draw_notehead_half, draw_notehead_whole,
-    draw_percussion_clef, draw_rest, draw_tie_arc, draw_treble_clef, FontId, GlyphCache,
+    draw_active_halo, draw_beam, draw_brace, draw_notehead_cross, draw_notehead_filled,
+    draw_notehead_half, draw_notehead_whole, draw_tie_arc, FontId, GlyphCache,
 };
 use crate::layout::ScoreLayout;
 use crate::model::{
@@ -174,13 +173,14 @@ impl ScoreRenderer {
 
         let total_dur = (score.total_seconds / config.tempo_multiplier.clamp(0.25, 3.0) as f64).max(0.01);
         let clamped_time = time_sec.clamp(0.0, total_dur);
-        let current_tick = layout.sec_to_tick(clamped_time, config.tempo_multiplier);
+        let current_tick_f = layout.sec_to_tick_f64(clamped_time, config.tempo_multiplier);
+        let current_tick = current_tick_f.round() as u32;
         let current_measure = layout.measure_at_tick(current_tick);
 
         let content_left = layout.left_margin;
         let playhead_ratio = config.playhead_ratio.clamp(0.14, 0.55);
         let playhead_x = content_left + (w - content_left) * playhead_ratio;
-        let camera_x = layout.x_for_tick(current_tick) - playhead_x;
+        let camera_x = layout.x_for_tick_f64(current_tick_f) - playhead_x;
 
         // Collect active sounding notes (staff_index, midi_pitch, start_tick, end_tick)
         let eff_sec = clamped_time * config.tempo_multiplier.clamp(0.25, 3.0) as f64;
@@ -342,6 +342,7 @@ impl ScoreRenderer {
                     if let Some(ks) = measure.key_sig {
                         draw_key_signature(
                             &mut self.pixmap,
+                            &mut self.glyphs,
                             active_clef,
                             ks,
                             screen_x + sp * 0.85,
@@ -355,7 +356,7 @@ impl ScoreRenderer {
                 // Mid-measure clef changes
                 for &(ctick, new_clef) in &measure.clef_changes {
                     let cx = layout.x_for_tick(ctick) - camera_x - sp * 1.6;
-                    draw_clef(&mut self.pixmap, new_clef, cx, sl.top_y, sp * 0.82, theme.ink);
+                    draw_clef(&mut self.pixmap, &mut self.glyphs, new_clef, cx, sl.top_y, sp * 0.82, theme.ink);
                     active_clef = new_clef;
                 }
 
@@ -363,16 +364,7 @@ impl ScoreRenderer {
                 if config.show_dynamics {
                     for &(dtick, ref label, _) in &measure.dynamics {
                         let dx = layout.x_for_tick(dtick) - camera_x;
-                        let dyn_size = (sp * 1.45).clamp(11.0, 26.0);
-                        self.glyphs.draw_text_center(
-                            &mut self.pixmap,
-                            FontId::SerifBold,
-                            label,
-                            dx,
-                            sl.top_y + sp * 5.75,
-                            dyn_size,
-                            theme.ink,
-                        );
+                        draw_dynamic(&mut self.pixmap, &mut self.glyphs, label, dx, sl.top_y + sp * 5.75, sp, theme.ink);
                     }
                 }
 
@@ -397,7 +389,7 @@ impl ScoreRenderer {
                             };
                             let _ = duration_ticks;
                             let r_color = theme.muted_ink;
-                            draw_rest(&mut self.pixmap, *duration_type, rx, sl.top_y, sp, r_color);
+                            draw_rest(&mut self.pixmap, &mut self.glyphs, *duration_type, rx, sl.top_y, sp, r_color);
                             if *dots > 0 && !*is_measure_rest {
                                 for d in 0..*dots {
                                     let dot_x = rx + sp * (0.95 + d as f32 * 0.48);
@@ -495,7 +487,7 @@ impl ScoreRenderer {
                                 // Visible accidental
                                 if let Some(&acc) = layout.visible_accidentals.get(&(sl.staff_index, m_idx, e_idx, i)) {
                                     let ax = ex - n_sp * (1.42 + acc_col as f32 * 0.95);
-                                    draw_accidental(&mut self.pixmap, acc, ax, ny, n_sp * 0.95, head_color);
+                                    draw_accidental(&mut self.pixmap, &mut self.glyphs, acc, ax, ny, n_sp * 0.95, head_color);
                                     acc_col += 1;
                                 }
 
@@ -540,7 +532,7 @@ impl ScoreRenderer {
                                     draw_vline(&mut self.pixmap, stem_x, y_start, y_end, stem_w, chord_color);
                                     let flags = duration_type.beam_count();
                                     if flags > 0 {
-                                        draw_flags(&mut self.pixmap, stem_x, y_end, n_sp, stem_up, flags, chord_color);
+                                        draw_flags(&mut self.pixmap, &mut self.glyphs, stem_x, y_end, n_sp, stem_up, flags, chord_color);
                                     }
                                 }
                             }
@@ -559,7 +551,7 @@ impl ScoreRenderer {
                     let y_end = if stem_up { tip_base - sp * 3.3 } else { tip_base + sp * 3.3 };
                     draw_vline(&mut self.pixmap, stem_x, base_y, y_end, (sp * 0.125).clamp(1.0, 2.4), color);
                     if bc > 0 {
-                        draw_flags(&mut self.pixmap, stem_x, y_end, sp, stem_up, bc, color);
+                        draw_flags(&mut self.pixmap, &mut self.glyphs, stem_x, y_end, sp, stem_up, bc, color);
                     }
                 }
                 continue;
@@ -787,10 +779,11 @@ impl ScoreRenderer {
             let active_clef = layout.active_clef_at_measure(staff, current_measure);
             let active_ks = layout.key_sig_at_measure(current_measure);
 
-            draw_clef(&mut self.pixmap, active_clef, clef_line_left + sp * 1.65, sl.top_y, sp, theme.ink);
+            draw_clef(&mut self.pixmap, &mut self.glyphs, active_clef, clef_line_left + sp * 1.65, sl.top_y, sp, theme.ink);
             if !score.parts[sl.part_index].is_percussion && active_ks != 0 {
                 draw_key_signature(
                     &mut self.pixmap,
+                    &mut self.glyphs,
                     active_clef,
                     active_ks,
                     clef_line_left + sp * 3.25,
@@ -968,18 +961,34 @@ impl ScoreRenderer {
     }
 }
 
-fn draw_clef(pixmap: &mut Pixmap, clef: ClefType, cx: f32, top_y: f32, sp: f32, color: Color) {
-    match clef {
-        ClefType::Treble => draw_treble_clef(pixmap, cx, top_y, sp, color),
-        ClefType::Bass => draw_bass_clef(pixmap, cx, top_y, sp, color),
-        ClefType::Alto => draw_c_clef(pixmap, cx, top_y + sp * 2.0, sp, color),
-        ClefType::Tenor => draw_c_clef(pixmap, cx, top_y + sp * 1.0, sp, color),
-        ClefType::Percussion => draw_percussion_clef(pixmap, cx, top_y, sp, color),
-    }
+fn draw_clef(
+    pixmap: &mut Pixmap,
+    glyphs: &mut GlyphCache,
+    clef: ClefType,
+    cx: f32,
+    top_y: f32,
+    sp: f32,
+    color: Color,
+) {
+    // SMuFL standard anchor origins:
+    // gClef (U+E050) -> G4 line (top_y + 3*sp)
+    // fClef (U+E062) -> F3 line (top_y + 1*sp)
+    // cClef (U+E05C) -> C line (middle line for Alto, 4th line for Tenor)
+    // unpitchedPercussionClef1 (U+E069) -> middle line (top_y + 2*sp)
+    let (ch, origin_y) = match clef {
+        ClefType::Treble => ('\u{E050}', top_y + sp * 3.0),
+        ClefType::Bass => ('\u{E062}', top_y + sp * 1.0),
+        ClefType::Alto => ('\u{E05C}', top_y + sp * 2.0),
+        ClefType::Tenor => ('\u{E05C}', top_y + sp * 1.0),
+        ClefType::Percussion => ('\u{E069}', top_y + sp * 2.0),
+    };
+    glyphs.draw_music_glyph(pixmap, ch, cx, origin_y, sp, true, color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_key_signature(
     pixmap: &mut Pixmap,
+    glyphs: &mut GlyphCache,
     clef: ClefType,
     key_sig: i8,
     start_x: f32,
@@ -998,7 +1007,7 @@ fn draw_key_signature(
         // step 0 = bottom line (top_y + 4*sp), step 8 = top line (top_y)
         let y = top_y + (8 - steps[i]) as f32 * (sp * 0.5);
         let x = start_x + i as f32 * (sp * 0.96);
-        draw_accidental(pixmap, acc, x, y, sp * 0.88, color);
+        draw_accidental(pixmap, glyphs, acc, x, y, sp, color);
     }
 }
 
@@ -1013,9 +1022,98 @@ fn draw_time_signature(
     sp: f32,
     color: Color,
 ) {
-    let size = (sp * 2.55).clamp(14.0, 44.0);
-    glyphs.draw_text_center(pixmap, FontId::SerifBold, &num.to_string(), cx, top_y + sp * 1.82, size, color);
-    glyphs.draw_text_center(pixmap, FontId::SerifBold, &den.to_string(), cx, top_y + sp * 3.82, size, color);
+    glyphs.draw_music_digits_center(pixmap, num, cx, top_y + sp * 1.0, sp, color);
+    glyphs.draw_music_digits_center(pixmap, den, cx, top_y + sp * 3.0, sp, color);
+}
+
+fn draw_accidental(
+    pixmap: &mut Pixmap,
+    glyphs: &mut GlyphCache,
+    acc: i8,
+    cx: f32,
+    cy: f32,
+    sp: f32,
+    color: Color,
+) {
+    let ch = match acc {
+        1 => '\u{E262}',  // accidentalSharp
+        -1 => '\u{E260}', // accidentalFlat
+        0 => '\u{E261}',  // accidentalNatural
+        2 => '\u{E263}',  // accidentalDoubleSharp
+        -2 => '\u{E264}', // accidentalDoubleFlat
+        _ => return,
+    };
+    glyphs.draw_music_glyph(pixmap, ch, cx, cy, sp, true, color);
+}
+
+fn draw_rest(
+    pixmap: &mut Pixmap,
+    glyphs: &mut GlyphCache,
+    duration_type: DurationType,
+    cx: f32,
+    top_y: f32,
+    sp: f32,
+    color: Color,
+) {
+    let (ch, origin_y) = match duration_type {
+        DurationType::Long | DurationType::Breve | DurationType::Whole => ('\u{E4E3}', top_y + sp * 1.0),
+        DurationType::Half => ('\u{E4E4}', top_y + sp * 2.0),
+        DurationType::Quarter => ('\u{E4E5}', top_y + sp * 2.0),
+        DurationType::Eighth => ('\u{E4E6}', top_y + sp * 2.0),
+        DurationType::Sixteenth => ('\u{E4E7}', top_y + sp * 2.0),
+        _ => ('\u{E4E8}', top_y + sp * 2.0),
+    };
+    glyphs.draw_music_glyph(pixmap, ch, cx, origin_y, sp, true, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flags(
+    pixmap: &mut Pixmap,
+    glyphs: &mut GlyphCache,
+    stem_x: f32,
+    tip_y: f32,
+    sp: f32,
+    stem_up: bool,
+    count: u8,
+    color: Color,
+) {
+    let ch = match (count, stem_up) {
+        (1, true) => '\u{E240}',
+        (1, false) => '\u{E241}',
+        (2, true) => '\u{E242}',
+        (2, false) => '\u{E243}',
+        (_, true) => '\u{E244}',
+        (_, false) => '\u{E245}',
+    };
+    glyphs.draw_music_glyph(pixmap, ch, stem_x, tip_y, sp, false, color);
+}
+
+fn draw_dynamic(
+    pixmap: &mut Pixmap,
+    glyphs: &mut GlyphCache,
+    label: &str,
+    cx: f32,
+    baseline_y: f32,
+    sp: f32,
+    color: Color,
+) {
+    let smufl = match label.trim() {
+        "ppp" => Some('\u{E52A}'),
+        "pp" => Some('\u{E52B}'),
+        "p" => Some('\u{E520}'),
+        "mp" => Some('\u{E52C}'),
+        "mf" => Some('\u{E52D}'),
+        "f" => Some('\u{E522}'),
+        "ff" => Some('\u{E52F}'),
+        "fff" => Some('\u{E530}'),
+        _ => None,
+    };
+    if let Some(ch) = smufl {
+        glyphs.draw_music_glyph(pixmap, ch, cx, baseline_y, sp * 0.85, true, color);
+    } else {
+        let dyn_size = (sp * 1.45).clamp(11.0, 26.0);
+        glyphs.draw_text_center(pixmap, FontId::SerifBold, label, cx, baseline_y, dyn_size, color);
+    }
 }
 
 fn draw_ledger_lines(
