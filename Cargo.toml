@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/score-engine"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

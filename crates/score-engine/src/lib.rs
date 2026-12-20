@@ -1,0 +1,440 @@
+pub mod audio;
+pub mod glyphs;
+pub mod layout;
+pub mod model;
+pub mod parser;
+pub mod renderer;
+
+use wasm_bindgen::prelude::*;
+
+use crate::audio::AudioEngine;
+use crate::layout::ScoreLayout;
+use crate::model::{PartSummary, RenderConfig, Score, ScoreMetadata};
+use crate::renderer::ScoreRenderer;
+
+#[wasm_bindgen]
+pub struct ScoreEngine {
+    score: Option<Score>,
+    layout: Option<ScoreLayout>,
+    config: RenderConfig,
+    renderer: ScoreRenderer,
+    audio: AudioEngine,
+}
+
+impl Default for ScoreEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl ScoreEngine {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> ScoreEngine {
+        #[cfg(target_arch = "wasm32")]
+        console_error_panic_hook::set_once();
+
+        let config = RenderConfig::default();
+        let renderer = ScoreRenderer::new(config.width, config.height);
+        ScoreEngine {
+            score: None,
+            layout: None,
+            config,
+            renderer,
+            audio: AudioEngine::new(),
+        }
+    }
+
+    pub fn load_score(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        let score = parser::parse_score(bytes).map_err(|e| JsValue::from_str(&e))?;
+        let layout = ScoreLayout::build(&score, &self.config);
+        self.score = Some(score);
+        self.layout = Some(layout);
+        Ok(self.get_metadata())
+    }
+
+    pub fn load_soundfont(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        let (name, presets) = self
+            .audio
+            .load_soundfont(bytes)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let json = serde_json::json!({
+            "name": name,
+            "preset_count": presets,
+            "size_bytes": bytes.len(),
+        });
+        Ok(json.to_string())
+    }
+
+    pub fn has_soundfont(&self) -> bool {
+        self.audio.has_soundfont()
+    }
+
+    pub fn set_config(&mut self, config_json: &str) -> Result<(), JsValue> {
+        let mut cfg: RenderConfig =
+            serde_json::from_str(config_json).map_err(|e| JsValue::from_str(&format!("Invalid config JSON: {e}")))?;
+        cfg.width = cfg.width.clamp(240, 3840);
+        cfg.height = cfg.height.clamp(240, 3840);
+        cfg.staff_scale = cfg.staff_scale.clamp(0.6, 1.8);
+        cfg.measure_spacing = cfg.measure_spacing.clamp(0.6, 2.0);
+        cfg.playhead_ratio = cfg.playhead_ratio.clamp(0.14, 0.55);
+        cfg.tempo_multiplier = cfg.tempo_multiplier.clamp(0.25, 3.0);
+
+        self.config = cfg;
+        self.renderer.ensure_size(self.config.width, self.config.height);
+        if let Some(score) = &self.score {
+            self.layout = Some(ScoreLayout::build(score, &self.config));
+        }
+        Ok(())
+    }
+
+    pub fn set_part_settings(
+        &mut self,
+        part_index: usize,
+        visible: bool,
+        muted: bool,
+        volume: f32,
+        gm_program: u8,
+    ) -> Result<(), JsValue> {
+        let Some(score) = self.score.as_mut() else {
+            return Err(JsValue::from_str("No score loaded"));
+        };
+        let Some(part) = score.parts.get_mut(part_index) else {
+            return Err(JsValue::from_str("Invalid part index"));
+        };
+        let visibility_changed = part.visible != visible;
+        part.visible = visible;
+        part.muted = muted;
+        part.volume = volume.clamp(0.0, 1.5);
+        if !part.is_percussion {
+            part.gm_program = gm_program.min(127);
+        }
+        if visibility_changed {
+            self.layout = Some(ScoreLayout::build(score, &self.config));
+        }
+        Ok(())
+    }
+
+    pub fn get_metadata(&self) -> String {
+        let Some(score) = &self.score else {
+            return "{}".to_string();
+        };
+        let measure_count = score.staves.iter().map(|s| s.measures.len()).max().unwrap_or(0);
+        let initial_bpm = score.tempo_events.first().map(|t| t.bpm).unwrap_or(120.0);
+        let initial_time_sig = score
+            .staves
+            .first()
+            .and_then(|s| s.measures.first())
+            .and_then(|m| m.time_sig)
+            .unwrap_or((4, 4));
+        let initial_key_sig = score
+            .staves
+            .first()
+            .and_then(|s| s.measures.first())
+            .and_then(|m| m.key_sig)
+            .unwrap_or(0);
+
+        let parts = score
+            .parts
+            .iter()
+            .map(|p| PartSummary {
+                index: p.index,
+                name: p.name.clone(),
+                short_name: p.short_name.clone(),
+                gm_program: p.gm_program,
+                is_percussion: p.is_percussion,
+                visible: p.visible,
+                muted: p.muted,
+                volume: p.volume,
+                staff_count: p.staff_indices.len(),
+            })
+            .collect();
+
+        let meta = ScoreMetadata {
+            title: score.title.clone(),
+            subtitle: score.subtitle.clone(),
+            composer: score.composer.clone(),
+            duration_seconds: self.get_duration_seconds(),
+            measure_count,
+            initial_bpm,
+            initial_time_sig,
+            initial_key_sig,
+            parts,
+        };
+        serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn get_duration_seconds(&self) -> f64 {
+        match &self.score {
+            Some(s) => s.total_seconds / self.config.tempo_multiplier.clamp(0.25, 3.0) as f64,
+            None => 0.0,
+        }
+    }
+
+    pub fn get_measure_at_time(&self, time_sec: f64) -> u32 {
+        match &self.layout {
+            Some(layout) => {
+                let tick = layout.sec_to_tick(time_sec, self.config.tempo_multiplier);
+                layout.measure_at_tick(tick) as u32
+            }
+            None => 0,
+        }
+    }
+
+    pub fn get_bpm_at_time(&self, time_sec: f64) -> f64 {
+        match &self.layout {
+            Some(layout) => {
+                let tick = layout.sec_to_tick(time_sec, self.config.tempo_multiplier);
+                layout.bpm_at_tick(tick, self.config.tempo_multiplier)
+            }
+            None => 120.0,
+        }
+    }
+
+    pub fn get_measure_start_time(&self, measure_index: usize) -> f64 {
+        match &self.layout {
+            Some(layout) => {
+                let tick = layout.measure_start_tick.get(measure_index).copied().unwrap_or(0);
+                layout.tick_to_sec(tick, self.config.tempo_multiplier)
+            }
+            None => 0.0,
+        }
+    }
+
+    pub fn render_frame(&mut self, time_sec: f64) {
+        if let (Some(score), Some(layout)) = (&self.score, &self.layout) {
+            self.renderer.render_frame(score, layout, &self.config, time_sec);
+        } else {
+            self.renderer.render_empty(&self.config);
+        }
+    }
+
+    pub fn frame_ptr(&self) -> *const u8 {
+        self.renderer.frame_bytes().as_ptr()
+    }
+
+    pub fn frame_len(&self) -> usize {
+        self.renderer.frame_bytes().len()
+    }
+
+    pub fn frame_width(&self) -> u32 {
+        self.renderer.width()
+    }
+
+    pub fn frame_height(&self) -> u32 {
+        self.renderer.height()
+    }
+
+    pub fn reset_audio_render(&mut self, sample_rate: u32) {
+        if let Some(score) = &self.score {
+            self.audio
+                .reset_render(score, sample_rate, self.config.tempo_multiplier);
+        }
+    }
+
+    pub fn render_audio_chunk(&mut self, num_frames: usize) -> Vec<f32> {
+        if self.score.is_none() || num_frames == 0 {
+            return vec![0.0; num_frames * 2];
+        }
+        self.audio.render_chunk(num_frames)
+    }
+}
+
+#[cfg(test)]
+impl ScoreEngine {
+    pub fn frame_bytes_slice(&self) -> &[u8] {
+        self.renderer.frame_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_MSCX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Division>480</Division>
+    <metaTag name="workTitle">Test Piece</metaTag>
+    <metaTag name="composer">Test Composer</metaTag>
+    <Part>
+      <Staff id="1"><defaultClef>G</defaultClef></Staff>
+      <Staff id="2"><defaultClef>F</defaultClef></Staff>
+      <trackName>Piano</trackName>
+      <Instrument id="piano">
+        <longName>Piano</longName>
+        <shortName>Pno.</shortName>
+        <Channel><program value="0"/></Channel>
+      </Instrument>
+    </Part>
+    <Part>
+      <Staff id="3"><defaultClef>PERC</defaultClef></Staff>
+      <trackName>Drumset</trackName>
+      <Instrument id="drumset">
+        <longName>Drums</longName>
+        <shortName>Dr.</shortName>
+        <useDrumset>1</useDrumset>
+      </Instrument>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <KeySig><concertKey>1</concertKey></KeySig>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Tempo><tempo>2.0</tempo></Tempo>
+          <Dynamic><subtype>mf</subtype></Dynamic>
+          <Chord><durationType>quarter</durationType><Note><pitch>67</pitch><tpc>15</tpc></Note></Chord>
+          <Chord><durationType>eighth</durationType><Note><pitch>69</pitch><tpc>17</tpc></Note></Chord>
+          <Chord><durationType>eighth</durationType><Note><pitch>71</pitch><tpc>19</tpc></Note></Chord>
+          <Chord><durationType>half</durationType><Note><Spanner type="Tie"><Tie/></Spanner><pitch>74</pitch><tpc>16</tpc></Note></Chord>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Chord><durationType>half</durationType><Note><Spanner type="Tie"><prev/></Spanner><pitch>74</pitch><tpc>16</tpc></Note></Chord>
+          <Rest><durationType>half</durationType></Rest>
+        </voice>
+      </Measure>
+    </Staff>
+    <Staff id="2">
+      <Measure>
+        <voice>
+          <KeySig><concertKey>1</concertKey></KeySig>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Chord><durationType>whole</durationType><Note><pitch>43</pitch><tpc>15</tpc></Note></Chord>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Chord><durationType>whole</durationType><Note><pitch>43</pitch><tpc>15</tpc></Note></Chord>
+        </voice>
+      </Measure>
+    </Staff>
+    <Staff id="3">
+      <Measure>
+        <voice>
+          <Chord><durationType>quarter</durationType><Note><pitch>36</pitch></Note></Chord>
+          <Chord><durationType>quarter</durationType><Note><pitch>38</pitch></Note></Chord>
+          <Chord><durationType>quarter</durationType><Note><pitch>42</pitch></Note></Chord>
+          <Chord><durationType>quarter</durationType><Note><pitch>38</pitch></Note></Chord>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Rest><durationType>measure</durationType></Rest>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+
+    #[test]
+    fn test_tpc_enharmonics() {
+        assert_eq!(parser::tpc_to_diatonic_and_acc(60, 14), (28, 0)); // C4
+        assert_eq!(parser::tpc_to_diatonic_and_acc(61, 21), (28, 1)); // C#4
+        assert_eq!(parser::tpc_to_diatonic_and_acc(61, 9), (29, -1)); // Db4
+        assert_eq!(parser::tpc_to_diatonic_and_acc(66, 20), (31, 1)); // F#4
+        assert_eq!(parser::tpc_to_diatonic_and_acc(70, 12), (34, -1)); // Bb4
+        assert_eq!(parser::tpc_to_diatonic_and_acc(64, 18), (30, 0)); // E4
+    }
+
+    #[test]
+    fn test_parse_tempo_ties_and_layout() {
+        let mut engine = ScoreEngine::new();
+        let meta_json = engine.load_score(SAMPLE_MSCX.as_bytes()).expect("parse failed");
+        let meta: ScoreMetadata = serde_json::from_str(&meta_json).unwrap();
+        assert_eq!(meta.title, "Test Piece");
+        assert_eq!(meta.composer, "Test Composer");
+        assert_eq!(meta.measure_count, 2);
+        assert!((meta.initial_bpm - 120.0).abs() < 0.01); // 2.0 QPS * 60 = 120 BPM
+        assert!((meta.duration_seconds - 4.0).abs() < 0.05);
+        assert_eq!(meta.parts.len(), 2);
+        assert_eq!(meta.parts[0].staff_count, 2);
+        assert!(meta.parts[1].is_percussion);
+
+        // Tied D5 in measure 1 half + measure 2 half => 1 continuous SoundNote of 4 quarters = 2.0s
+        let score = engine.score.as_ref().unwrap();
+        let d5_notes: Vec<_> = score.sound_notes.iter().filter(|n| n.midi_pitch == 74).collect();
+        assert_eq!(d5_notes.len(), 1);
+        assert!((d5_notes[0].end_sec - d5_notes[0].start_sec - 2.0).abs() < 0.01);
+
+        // Layout monotonicity
+        let layout = engine.layout.as_ref().unwrap();
+        assert!(layout.x_for_tick(480) > layout.x_for_tick(0));
+        assert!(layout.x_for_tick(1920) > layout.x_for_tick(960));
+    }
+
+    #[test]
+    fn test_render_orientations_themes_and_active_highlight() {
+        let mut engine = ScoreEngine::new();
+        engine.load_score(SAMPLE_MSCX.as_bytes()).unwrap();
+
+        for (w, h, theme) in [
+            (1280u32, 720u32, "ConcertIvory"),
+            (720u32, 1280u32, "MidnightScore"),
+            (720u32, 720u32, "StudioCrisp"),
+            (960u32, 720u32, "ClassicSepia"),
+        ] {
+            let cfg = format!(
+                r#"{{"width":{w},"height":{h},"theme":"{theme}","staff_scale":1.0,"measure_spacing":1.0,"playhead_ratio":0.28,"tempo_multiplier":1.0,"show_header":true,"show_part_names":true,"show_measure_numbers":true,"show_active_highlight":true,"show_progress_bar":true,"show_dynamics":true}}"#
+            );
+            engine.set_config(&cfg).unwrap();
+            engine.render_frame(0.1);
+            let f1 = engine.frame_bytes_slice().to_vec();
+            assert_eq!(f1.len(), (w * h * 4) as usize);
+
+            engine.render_frame(1.2);
+            let f2 = engine.frame_bytes_slice();
+            assert_ne!(f1.as_slice(), f2, "frame should scroll and change active highlight");
+        }
+    }
+
+    #[test]
+    fn test_audio_synthesis_with_soundfont_and_mute() {
+        let sf_path = std::path::Path::new("../../public/soundfonts/TimGM6mb.sf2");
+        if !sf_path.exists() {
+            return;
+        }
+        let sf_bytes = std::fs::read(sf_path).unwrap();
+        let mut engine = ScoreEngine::new();
+        engine.load_score(SAMPLE_MSCX.as_bytes()).unwrap();
+        engine.load_soundfont(&sf_bytes).unwrap();
+        assert!(engine.has_soundfont());
+
+        engine.reset_audio_render(48_000);
+        let chunk = engine.render_audio_chunk(24_000);
+        assert_eq!(chunk.len(), 48_000);
+        let peak = chunk.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(chunk.iter().all(|s| s.is_finite()));
+        assert!(peak > 0.01, "expected non-silent SoundFont audio, got peak={peak}");
+
+        // Mute both parts => silence
+        engine.set_part_settings(0, true, true, 0.8, 0).unwrap();
+        engine.set_part_settings(1, true, true, 0.8, 0).unwrap();
+        engine.reset_audio_render(48_000);
+        let muted = engine.render_audio_chunk(12_000);
+        let muted_peak = muted.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(muted_peak < 1e-4, "expected silent output when muted, got {muted_peak}");
+    }
+
+    #[test]
+    fn test_parse_all_sample_mscz_files() {
+        for (file, expected_parts, expected_measures) in [
+            ("chamber-trio.mscz", 3, 16),
+            ("nocturne-piano.mscz", 1, 12),
+            ("brass-groove.mscz", 4, 12),
+        ] {
+            let p = std::path::Path::new("../../public/samples").join(file);
+            if !p.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&p).unwrap();
+            let mut engine = ScoreEngine::new();
+            let meta_json = engine.load_score(&bytes).expect(file);
+            let meta: ScoreMetadata = serde_json::from_str(&meta_json).unwrap();
+            assert_eq!(meta.parts.len(), expected_parts, "{file} parts");
+            assert_eq!(meta.measure_count, expected_measures, "{file} measures");
+            assert!(meta.duration_seconds > 10.0, "{file} duration");
+        }
+    }
+}

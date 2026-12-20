@@ -1,0 +1,26 @@
+{
+  "name": "score-to-video-studio",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "wasm-pack build crates/score-engine --target web --out-dir ../../src/wasm --release",
+    "dev": "vite",
+    "build": "npm run build:wasm && tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "samples": "node scripts/generate-samples.mjs"
+  },
+  "dependencies": {
+    "mp4-muxer": "^5.2.2",
+    "webm-muxer": "^5.1.4"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vite": "^6.3.5",
+    "wasm-pack": "^0.15.2"
+  },
+  "allowScripts": {
+    "wasm-pack@0.15.2": true,
+    "esbuild@0.25.12": true
+  }
+}

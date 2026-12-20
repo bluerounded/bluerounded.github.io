@@ -1,0 +1,502 @@
+use std::collections::HashMap;
+
+use crate::model::{ClefType, RenderConfig, Score, StaffEvent};
+
+#[derive(Debug, Clone)]
+pub struct TempoSegment {
+    pub start_tick: u32,
+    pub start_sec: f64,
+    pub bpm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StaffLayout {
+    pub staff_index: usize,
+    pub part_index: usize,
+    pub top_y: f32,
+    pub is_first_in_part: bool,
+    pub is_last_in_part: bool,
+    pub part_staff_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BeamGroup {
+    pub staff_index: usize,
+    pub measure_index: usize,
+    pub voice: u8,
+    pub event_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisibleAccidental {
+    pub staff_index: usize,
+    pub measure_index: usize,
+    pub event_index: usize,
+    pub note_index: usize,
+    pub acc: i8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScoreLayout {
+    pub staff_space: f32,
+    pub header_height: f32,
+    pub footer_height: f32,
+    pub left_margin: f32,
+    pub staff_layouts: Vec<StaffLayout>,
+    pub measure_x: Vec<f32>,
+    pub measure_w: Vec<f32>,
+    pub measure_lead_pad: Vec<f32>,
+    pub measure_start_tick: Vec<u32>,
+    pub measure_duration_tick: Vec<u32>,
+    pub total_width: f32,
+    pub tempo_segments: Vec<TempoSegment>,
+    pub division: u32,
+    pub beam_groups: Vec<BeamGroup>,
+    pub visible_accidentals: HashMap<(usize, usize, usize, usize), i8>,
+    pub measure_key_sigs: Vec<i8>,
+    pub measure_time_sigs: Vec<(u32, u32)>,
+}
+
+impl ScoreLayout {
+    pub fn build(score: &Score, config: &RenderConfig) -> Self {
+        let w = config.width.max(320) as f32;
+        let h = config.height.max(240) as f32;
+
+        let header_height = if config.show_header {
+            (h * 0.125).clamp(52.0, 128.0)
+        } else {
+            (h * 0.04).clamp(16.0, 36.0)
+        };
+        let footer_height = if config.show_progress_bar {
+            (h * 0.095).clamp(40.0, 88.0)
+        } else {
+            (h * 0.04).clamp(16.0, 32.0)
+        };
+
+        let usable_h = (h - header_height - footer_height).max(120.0);
+
+        // Determine visible staves preserving part grouping order
+        let mut visible_staves: Vec<(usize, usize, bool, bool, usize)> = Vec::new();
+        for part in &score.parts {
+            if !part.visible {
+                continue;
+            }
+            let cnt = part.staff_indices.len();
+            for (pos, &s_idx) in part.staff_indices.iter().enumerate() {
+                if s_idx < score.staves.len() {
+                    visible_staves.push((s_idx, part.index, pos == 0, pos == cnt - 1, cnt));
+                }
+            }
+        }
+        if visible_staves.is_empty() && !score.staves.is_empty() {
+            visible_staves.push((0, score.staves[0].part_index, true, true, 1));
+        }
+
+        // Compute ideal staff_space so all visible staves fit comfortably in Portrait, Square, and Landscape
+        let mut total_units = 0.0f32;
+        for (i, &(_, _, is_first, _, _)) in visible_staves.iter().enumerate() {
+            if i > 0 {
+                // Tighter gap between grand-staff staves, wider gap between distinct parts
+                total_units += if is_first { 6.2 } else { 4.2 };
+            }
+            total_units += 4.0; // 5 lines = 4 staff spaces
+        }
+        let vertical_padding_units = 6.5;
+        let auto_sp = usable_h / (total_units + vertical_padding_units).max(8.0);
+        let base_cap = (h.min(w) * 0.025).clamp(7.0, 26.0);
+        let staff_space = (auto_sp.min(base_cap) * config.staff_scale.clamp(0.6, 1.8)).clamp(5.0, 34.0);
+
+        let actual_total_h = total_units * staff_space;
+        let mut cur_y = header_height + (usable_h - actual_total_h) * 0.5;
+        // Clamp so top staff doesn't collide with header when zoomed in
+        cur_y = cur_y.max(header_height + staff_space * 2.2);
+
+        let mut staff_layouts = Vec::with_capacity(visible_staves.len());
+        for (i, &(s_idx, p_idx, is_first, is_last, cnt)) in visible_staves.iter().enumerate() {
+            if i > 0 {
+                cur_y += if is_first { 6.2 * staff_space } else { 4.2 * staff_space };
+            }
+            staff_layouts.push(StaffLayout {
+                staff_index: s_idx,
+                part_index: p_idx,
+                top_y: cur_y,
+                is_first_in_part: is_first,
+                is_last_in_part: is_last,
+                part_staff_count: cnt,
+            });
+            cur_y += 4.0 * staff_space;
+        }
+
+        // Compute sticky left margin width (accommodates optional part names, clef, and initial key sig)
+        let part_label_w = if config.show_part_names {
+            (staff_space * 6.8).clamp(54.0, (w * 0.14).max(70.0))
+        } else {
+            staff_space * 1.4
+        };
+        let initial_key = score
+            .staves
+            .first()
+            .and_then(|s| s.measures.first())
+            .and_then(|m| m.key_sig)
+            .unwrap_or(0)
+            .unsigned_abs() as f32;
+        let clef_and_key_w = staff_space * (4.6 + initial_key * 1.05);
+        let left_margin = (part_label_w + clef_and_key_w).clamp(62.0, w * 0.30);
+
+        // Build measure geometry from reference staff (longest measure list)
+        let measure_count = score.staves.iter().map(|s| s.measures.len()).max().unwrap_or(0);
+        let px_per_quarter = staff_space * 6.4 * config.measure_spacing.clamp(0.6, 2.0);
+
+        let mut measure_x = Vec::with_capacity(measure_count);
+        let mut measure_w = Vec::with_capacity(measure_count);
+        let mut measure_lead_pad = Vec::with_capacity(measure_count);
+        let mut measure_start_tick = Vec::with_capacity(measure_count);
+        let mut measure_duration_tick = Vec::with_capacity(measure_count);
+        let mut measure_key_sigs = Vec::with_capacity(measure_count);
+        let mut measure_time_sigs = Vec::with_capacity(measure_count);
+
+        let mut running_x = staff_space * 2.0; // slight lead-in after sticky margin
+        let mut cur_key: i8 = 0;
+        let mut cur_ts: (u32, u32) = (4, 4);
+
+        for m_idx in 0..measure_count {
+            let ref_measure = score
+                .staves
+                .iter()
+                .find_map(|s| s.measures.get(m_idx))
+                .expect("measure index exists");
+            let start_tick = ref_measure.start_tick;
+            let dur_ticks = ref_measure.duration_ticks.max(1);
+            let quarters = dur_ticks as f32 / score.division.max(1) as f32;
+
+            // Count max rhythmic density across all visible staves for breathing room
+            let mut max_events = 0usize;
+            for st in &score.staves {
+                if let Some(m) = st.measures.get(m_idx) {
+                    if let Some(k) = m.key_sig {
+                        cur_key = k;
+                    }
+                    if let Some(ts) = m.time_sig {
+                        cur_ts = ts;
+                    }
+                    let count = m.events.iter().filter(|e| match e {
+                        StaffEvent::Chord { is_grace, .. } => !*is_grace,
+                        StaffEvent::Rest { .. } => true,
+                    }).count();
+                    max_events = max_events.max(count);
+                }
+            }
+
+            let has_ts = m_idx == 0 || ref_measure.time_sig.is_some();
+            let has_mid_ks = m_idx > 0 && ref_measure.key_sig.is_some();
+            let ks_pad = if has_mid_ks {
+                ref_measure.key_sig.unwrap_or(0).unsigned_abs() as f32 * staff_space * 1.05
+            } else {
+                0.0
+            };
+            let lead_pad = staff_space * if has_ts { 4.2 } else { 1.6 } + ks_pad;
+
+            let base_w = quarters * px_per_quarter;
+            let density_w = (max_events as f32) * staff_space * 2.45;
+            let mw = base_w.max(density_w).max(staff_space * 10.5) + lead_pad;
+
+            measure_x.push(running_x);
+            measure_w.push(mw);
+            measure_lead_pad.push(lead_pad);
+            measure_start_tick.push(start_tick);
+            measure_duration_tick.push(dur_ticks);
+            measure_key_sigs.push(cur_key);
+            measure_time_sigs.push(cur_ts);
+            running_x += mw;
+        }
+
+        // Build tempo map
+        let mut tempo_segments = Vec::with_capacity(score.tempo_events.len().max(1));
+        let mut sec = 0.0f64;
+        let mut prev_tick = 0u32;
+        let mut prev_bpm = score.tempo_events.first().map(|t| t.bpm).unwrap_or(120.0);
+        if score.tempo_events.is_empty() {
+            tempo_segments.push(TempoSegment {
+                start_tick: 0,
+                start_sec: 0.0,
+                bpm: 120.0,
+            });
+        } else {
+            for (i, t) in score.tempo_events.iter().enumerate() {
+                if i > 0 {
+                    let dt = t.tick.saturating_sub(prev_tick) as f64;
+                    sec += (dt / score.division.max(1) as f64) * (60.0 / prev_bpm);
+                }
+                tempo_segments.push(TempoSegment {
+                    start_tick: t.tick,
+                    start_sec: sec,
+                    bpm: t.bpm.max(20.0),
+                });
+                prev_tick = t.tick;
+                prev_bpm = t.bpm.max(20.0);
+            }
+        }
+
+        // Precompute beam groups and visible accidentals
+        let beam_groups = build_beam_groups(score, &measure_time_sigs);
+        let visible_accidentals = build_visible_accidentals(score, &measure_key_sigs);
+
+        Self {
+            staff_space,
+            header_height,
+            footer_height,
+            left_margin,
+            staff_layouts,
+            measure_x,
+            measure_w,
+            measure_lead_pad,
+            measure_start_tick,
+            measure_duration_tick,
+            total_width: running_x + staff_space * 4.0,
+            tempo_segments,
+            division: score.division.max(1),
+            beam_groups,
+            visible_accidentals,
+            measure_key_sigs,
+            measure_time_sigs,
+        }
+    }
+
+    pub fn x_for_tick(&self, tick: u32) -> f32 {
+        if self.measure_start_tick.is_empty() {
+            return 0.0;
+        }
+        // Binary search for measure containing `tick`
+        let idx = match self.measure_start_tick.binary_search(&tick) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let start = self.measure_start_tick[idx];
+        let dur = self.measure_duration_tick[idx].max(1);
+        let local_frac = ((tick as f64 - start as f64) / dur as f64).clamp(0.0, 1.0) as f32;
+        let pad_left = self.measure_lead_pad.get(idx).copied().unwrap_or(self.staff_space * 1.6);
+        let pad_right = self.staff_space * 1.25;
+        let inner_w = (self.measure_w[idx] - pad_left - pad_right).max(1.0);
+        self.measure_x[idx] + pad_left + local_frac * inner_w
+    }
+
+    pub fn sec_to_tick(&self, time_sec: f64, tempo_mult: f32) -> u32 {
+        let eff_sec = (time_sec.max(0.0)) * (tempo_mult.clamp(0.25, 3.0) as f64);
+        if self.tempo_segments.is_empty() {
+            return (eff_sec * 2.0 * self.division as f64) as u32;
+        }
+        let mut idx = 0usize;
+        for (i, seg) in self.tempo_segments.iter().enumerate() {
+            if seg.start_sec <= eff_sec {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        let seg = &self.tempo_segments[idx];
+        let dt_sec = (eff_sec - seg.start_sec).max(0.0);
+        let dt_ticks = dt_sec * (seg.bpm / 60.0) * (self.division as f64);
+        seg.start_tick.saturating_add(dt_ticks.round() as u32)
+    }
+
+    pub fn tick_to_sec(&self, tick: u32, tempo_mult: f32) -> f64 {
+        let mult = tempo_mult.clamp(0.25, 3.0) as f64;
+        if self.tempo_segments.is_empty() {
+            return ((tick as f64 / self.division as f64) * 0.5) / mult;
+        }
+        let mut idx = 0usize;
+        for (i, seg) in self.tempo_segments.iter().enumerate() {
+            if seg.start_tick <= tick {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        let seg = &self.tempo_segments[idx];
+        let dt = tick.saturating_sub(seg.start_tick) as f64;
+        let raw_sec = seg.start_sec + (dt / self.division as f64) * (60.0 / seg.bpm);
+        raw_sec / mult
+    }
+
+    pub fn bpm_at_tick(&self, tick: u32, tempo_mult: f32) -> f64 {
+        let mut bpm = self.tempo_segments.first().map(|s| s.bpm).unwrap_or(120.0);
+        for seg in &self.tempo_segments {
+            if seg.start_tick <= tick {
+                bpm = seg.bpm;
+            } else {
+                break;
+            }
+        }
+        bpm * tempo_mult.clamp(0.25, 3.0) as f64
+    }
+
+    pub fn measure_at_tick(&self, tick: u32) -> usize {
+        if self.measure_start_tick.is_empty() {
+            return 0;
+        }
+        match self.measure_start_tick.binary_search(&tick) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        }
+    }
+
+    pub fn active_clef_at_measure(&self, staff: &crate::model::Staff, measure_idx: usize) -> ClefType {
+        let mut clef = staff.initial_clef;
+        for m in staff.measures.iter().take(measure_idx) {
+            if let Some(&(_, c)) = m.clef_changes.last() {
+                clef = c;
+            }
+        }
+        clef
+    }
+
+    pub fn key_sig_at_measure(&self, measure_idx: usize) -> i8 {
+        self.measure_key_sigs.get(measure_idx).copied().unwrap_or(0)
+    }
+}
+
+fn build_beam_groups(score: &Score, measure_time_sigs: &[(u32, u32)]) -> Vec<BeamGroup> {
+    let mut groups = Vec::new();
+    let div = score.division.max(1);
+
+    for (s_idx, staff) in score.staves.iter().enumerate() {
+        for (m_idx, measure) in staff.measures.iter().enumerate() {
+            let (ts_n, ts_d) = measure_time_sigs.get(m_idx).copied().unwrap_or((4, 4));
+            // Beat grouping: compound meters (6/8, 9/8, 12/8) group by dotted quarter
+            let beat_ticks = if ts_d == 8 && ts_n % 3 == 0 && ts_n >= 6 {
+                div * 3 / 2
+            } else if ts_d == 4 {
+                div
+            } else {
+                (div * 4) / ts_d.max(1)
+            };
+
+            let mut by_voice: HashMap<u8, Vec<(usize, u32, u8)>> = HashMap::new();
+            for (e_idx, ev) in measure.events.iter().enumerate() {
+                if let StaffEvent::Chord {
+                    tick,
+                    duration_type,
+                    voice,
+                    is_grace,
+                    ..
+                } = ev
+                {
+                    if *is_grace {
+                        continue;
+                    }
+                    let bc = duration_type.beam_count();
+                    by_voice
+                        .entry(*voice)
+                        .or_default()
+                        .push((e_idx, tick.saturating_sub(measure.start_tick), bc));
+                }
+            }
+
+            for (voice, list) in by_voice {
+                let mut current: Vec<usize> = Vec::new();
+                let mut current_beat: Option<u32> = None;
+
+                for (e_idx, rel_tick, bc) in list {
+                    let beat = rel_tick / beat_ticks.max(1);
+                    if bc > 0 {
+                        if current_beat == Some(beat) {
+                            current.push(e_idx);
+                        } else {
+                            if current.len() >= 2 {
+                                groups.push(BeamGroup {
+                                    staff_index: s_idx,
+                                    measure_index: m_idx,
+                                    voice,
+                                    event_indices: current.clone(),
+                                });
+                            }
+                            current.clear();
+                            current.push(e_idx);
+                            current_beat = Some(beat);
+                        }
+                    } else {
+                        if current.len() >= 2 {
+                            groups.push(BeamGroup {
+                                staff_index: s_idx,
+                                measure_index: m_idx,
+                                voice,
+                                event_indices: current.clone(),
+                            });
+                        }
+                        current.clear();
+                        current_beat = None;
+                    }
+                }
+                if current.len() >= 2 {
+                    groups.push(BeamGroup {
+                        staff_index: s_idx,
+                        measure_index: m_idx,
+                        voice,
+                        event_indices: current,
+                    });
+                }
+            }
+        }
+    }
+    groups
+}
+
+/// Key signature accidental map for diatonic steps C=0..B=6.
+fn key_sig_step_acc(key_sig: i8) -> [i8; 7] {
+    // Sharp order: F(3), C(0), G(4), D(1), A(5), E(2), B(6)
+    const SHARP_ORDER: [usize; 7] = [3, 0, 4, 1, 5, 2, 6];
+    // Flat order: B(6), E(2), A(5), D(1), G(4), C(0), F(3)
+    const FLAT_ORDER: [usize; 7] = [6, 2, 5, 1, 4, 0, 3];
+    let mut map = [0i8; 7];
+    if key_sig > 0 {
+        for &step in SHARP_ORDER.iter().take((key_sig as usize).min(7)) {
+            map[step] = 1;
+        }
+    } else if key_sig < 0 {
+        for &step in FLAT_ORDER.iter().take(((-key_sig) as usize).min(7)) {
+            map[step] = -1;
+        }
+    }
+    map
+}
+
+fn build_visible_accidentals(
+    score: &Score,
+    measure_key_sigs: &[i8],
+) -> HashMap<(usize, usize, usize, usize), i8> {
+    let mut out = HashMap::new();
+    for (s_idx, staff) in score.staves.iter().enumerate() {
+        let is_perc = score
+            .parts
+            .get(staff.part_index)
+            .map(|p| p.is_percussion)
+            .unwrap_or(false);
+        if is_perc {
+            continue;
+        }
+        for (m_idx, measure) in staff.measures.iter().enumerate() {
+            let ks = measure_key_sigs.get(m_idx).copied().unwrap_or(0);
+            let ks_map = key_sig_step_acc(ks);
+            let mut active_state: HashMap<i32, i8> = HashMap::new();
+
+            for (e_idx, ev) in measure.events.iter().enumerate() {
+                if let StaffEvent::Chord { notes, .. } = ev {
+                    for (n_idx, n) in notes.iter().enumerate() {
+                        let step = n.diatonic_pos.rem_euclid(7) as usize;
+                        let expected = *active_state.get(&n.diatonic_pos).unwrap_or(&ks_map[step]);
+                        if let Some(exp) = n.explicit_accidental {
+                            out.insert((s_idx, m_idx, e_idx, n_idx), exp);
+                            active_state.insert(n.diatonic_pos, exp);
+                        } else if n.accidental_from_tpc != expected {
+                            out.insert((s_idx, m_idx, e_idx, n_idx), n.accidental_from_tpc);
+                            active_state.insert(n.diatonic_pos, n.accidental_from_tpc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
