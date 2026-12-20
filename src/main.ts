@@ -143,7 +143,7 @@ function updateSoundFontUI(info: SoundFontInfo): void {
   sfLabel.textContent = info.name;
   sfCardName.textContent = info.name;
   const mb = (info.size_bytes / (1024 * 1024)).toFixed(1);
-  sfCardMeta.textContent = `${info.preset_count} presets · ${mb} MB · ${info.isCustom ? 'Custom SF2' : 'Bundled GM'}`;
+  sfCardMeta.textContent = `${info.preset_count} presets · ${mb} MB`;
   resetSf2Btn.hidden = !info.isCustom;
 }
 
@@ -163,7 +163,7 @@ function updateTransportUI(timeSec: number): void {
   timecodeLabel.textContent = `${formatTime(timeSec)} / ${formatTime(dur)}`;
   const mIdx = bridge.getMeasureAtTime(timeSec);
   const bpm = Math.round(bridge.getBpmAtTime(timeSec));
-  measureLabel.textContent = `Measure ${mIdx + 1} / ${scoreMeta.measure_count} · ${bpm} BPM`;
+  measureLabel.textContent = `m. ${mIdx + 1}/${scoreMeta.measure_count} · ${bpm} BPM`;
 }
 
 function syncPlayButton(): void {
@@ -297,7 +297,8 @@ async function refreshCodecSummary(): Promise<void> {
     const factor = exportQuality === 'standard' ? 0.08 : exportQuality === 'high' ? 0.14 : 0.22;
     const bps = Math.max(1_200_000, Math.min(28_000_000, config.width * config.height * exportFps * factor));
     const estMb = ((bps + 160_000) * (dur + 1.25)) / (8 * 1024 * 1024);
-    estimateNoteEl.textContent = `Estimated output ~${estMb.toFixed(1)} MB · ${Math.ceil((dur + 1.25) * exportFps)} frames`;
+    const frames = Math.ceil((dur + 1.25) * exportFps);
+    estimateNoteEl.textContent = `~${estMb.toFixed(1)} MB · ${frames}f`;
   }
 }
 
@@ -629,8 +630,8 @@ async function bootstrap(): Promise<void> {
     await bridge.init();
     bridge.setConfig(config);
   } catch (err) {
-    console.error('WASM initialization failed:', err);
-    showToast('Failed to initialize Rust/WASM engine', 5000);
+    console.error('Initialization failed:', err);
+    showToast('Init error', 5000);
     return;
   }
 
@@ -646,9 +647,9 @@ async function bootstrap(): Promise<void> {
   } catch (err) {
     console.warn('Default SoundFont unavailable, using built-in synth:', err);
     sfDot.className = 'sf-dot error';
-    sfLabel.textContent = 'Fallback synth';
-    sfCardName.textContent = 'Built-in Fallback Synth';
-    sfCardMeta.textContent = 'Upload an .sf2 for realistic instruments';
+    sfLabel.textContent = 'Synth';
+    sfCardName.textContent = 'Built-in synth';
+    sfCardMeta.textContent = '—';
   }
 }
 

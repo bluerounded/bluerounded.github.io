@@ -9,7 +9,7 @@ export function renderPartsList(
   if (parts.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'parts-empty';
-    empty.textContent = 'No instruments found in this score.';
+    empty.textContent = 'No tracks';
     container.appendChild(empty);
     return;
   }
@@ -27,7 +27,7 @@ export function renderPartsList(
     nameEl.textContent = part.name;
     const subEl = document.createElement('span');
     subEl.textContent = part.is_percussion
-      ? 'Percussion · Ch. 10'
+      ? 'Ch. 10'
       : `${part.staff_count} ${part.staff_count === 1 ? 'staff' : 'staves'}`;
     title.append(nameEl, subEl);
 
@@ -38,10 +38,10 @@ export function renderPartsList(
     visBtn.type = 'button';
     visBtn.id = `part-vis-${part.index}`;
     visBtn.className = `chip-toggle ${part.visible ? '' : 'active'}`;
-    visBtn.textContent = part.visible ? 'Shown' : 'Hidden';
+    visBtn.textContent = part.visible ? 'Show' : 'Hide';
     visBtn.addEventListener('click', () => {
       part.visible = !part.visible;
-      visBtn.textContent = part.visible ? 'Shown' : 'Hidden';
+      visBtn.textContent = part.visible ? 'Show' : 'Hide';
       visBtn.classList.toggle('active', !part.visible);
       onChange(part, false);
     });
@@ -50,10 +50,10 @@ export function renderPartsList(
     muteBtn.type = 'button';
     muteBtn.id = `part-mute-${part.index}`;
     muteBtn.className = `chip-toggle ${part.muted ? 'active' : ''}`;
-    muteBtn.textContent = part.muted ? 'Muted' : 'Audio';
+    muteBtn.textContent = part.muted ? 'Mute' : 'On';
     muteBtn.addEventListener('click', () => {
       part.muted = !part.muted;
-      muteBtn.textContent = part.muted ? 'Muted' : 'Audio';
+      muteBtn.textContent = part.muted ? 'Mute' : 'On';
       muteBtn.classList.toggle('active', part.muted);
       onChange(part, true);
     });
@@ -66,7 +66,7 @@ export function renderPartsList(
       const sel = document.createElement('select');
       sel.className = 'select-input';
       sel.id = `part-prog-${part.index}`;
-      sel.style.height = '32px';
+      sel.style.height = '30px';
       sel.style.fontSize = '12px';
       GM_INSTRUMENTS.forEach((instName, idx) => {
         const opt = document.createElement('option');
