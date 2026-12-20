@@ -517,4 +517,166 @@ mod tests {
             );
         }
     }
+
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, data) in entries {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn test_ms4_mscz_with_style_first_in_container() {
+        let container = br#"<?xml version="1.0" encoding="UTF-8"?>
+<container>
+  <rootfiles>
+    <rootfile full-path="score_style.mss"/>
+    <rootfile full-path="Excerpts/Violin.mscx"/>
+    <rootfile full-path="MainScore.mscx"/>
+  </rootfiles>
+</container>"#;
+
+        let style_mss = br#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00"><Style><pageWidth>8.5</pageWidth></Style></museScore>"#;
+
+        let excerpt = br#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Division>480</Division>
+    <metaTag name="workTitle">Excerpt Only</metaTag>
+    <Part><Staff id="1"/><trackName>Violin</trackName></Part>
+    <Staff id="1"><Measure><voice><Chord><durationType>whole</durationType><Note><pitch>67</pitch><tpc>15</tpc></Note></Chord></voice></Measure></Staff>
+  </Score>
+</museScore>"#;
+
+        let main_score = br#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Division>480</Division>
+    <VBox>
+      <Text><style>title</style><text><b>MS4 Real</b> Title</text></Text>
+      <Text><style>composer</style><text>Ada</text></Text>
+    </VBox>
+    <Part>
+      <Staff id="1"><defaultClef>G</defaultClef></Staff>
+      <Instrument id="piano">
+        <longName><font size="11"/>Grand Piano</longName>
+        <shortName><font size="10"/>Pno.</shortName>
+        <Channel><program value="0"/></Channel>
+      </Instrument>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+
+        let mscz = build_zip(&[
+            ("META-INF/container.xml", container),
+            ("score_style.mss", style_mss),
+            ("Excerpts/Violin.mscx", excerpt),
+            ("MainScore.mscx", main_score),
+        ]);
+
+        let mut engine = ScoreEngine::new();
+        let meta_json = engine.load_score(&mscz).expect("should skip style_mss and excerpts");
+        let meta: ScoreMetadata = serde_json::from_str(&meta_json).unwrap();
+        assert_eq!(meta.title, "MS4 Real Title");
+        assert_eq!(meta.composer, "Ada");
+        assert_eq!(meta.parts[0].name, "Grand Piano");
+        assert_eq!(meta.measure_count, 1);
+    }
+
+    #[test]
+    fn test_mscx_without_score_wrapper() {
+        let xml = "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<museScore version=\"3.02\">
+  <Part>
+    <Staff id=\"1\"/>
+    <trackName>Flute</trackName>
+  </Part>
+  <Staff id=\"1\">
+    <Measure>
+      <voice>
+        <Chord><durationType>quarter</durationType><Note><pitch>72</pitch><tpc>14</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>74</pitch><tpc>16</tpc></Note></Chord>
+        <Rest><durationType>half</durationType></Rest>
+      </voice>
+    </Measure>
+  </Staff>
+</museScore>";
+
+        let mut engine = ScoreEngine::new();
+        let meta_json = engine.load_score(xml.as_bytes()).expect("should parse without <Score>");
+        let meta: ScoreMetadata = serde_json::from_str(&meta_json).unwrap();
+        assert_eq!(meta.parts.len(), 1);
+        assert_eq!(meta.parts[0].name, "Flute");
+        assert_eq!(meta.measure_count, 1);
+    }
+
+    #[test]
+    fn test_musicxml_partwise_and_mxl() {
+        let mxml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <work><work-title>MusicXML Waltz</work-title></work>
+  <identification><creator type="composer">Test</creator></identification>
+  <part-list>
+    <score-part id="P1">
+      <part-name>Piano</part-name>
+      <midi-instrument id="P1-I1"><midi-program>1</midi-program></midi-instrument>
+    </score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions>
+        <key><fifths>1</fifths></key>
+        <time><beats>3</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <direction><sound tempo="120"/></direction>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type><staff>1</staff></note>
+      <note><chord/><pitch><step>B</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><type>half</type><staff>1</staff></note>
+      <backup><duration>6</duration></backup>
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>6</duration><type>half</type><dot/><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let mut engine = ScoreEngine::new();
+        let meta_json = engine.load_score(mxml).expect("plain MusicXML failed");
+        let meta: ScoreMetadata = serde_json::from_str(&meta_json).unwrap();
+        assert_eq!(meta.title, "MusicXML Waltz");
+        assert_eq!(meta.composer, "Test");
+        assert_eq!(meta.parts.len(), 1);
+        assert_eq!(meta.parts[0].staff_count, 2);
+        assert!(meta.duration_seconds > 1.0);
+
+        let container = br#"<?xml version="1.0" encoding="UTF-8"?>
+<container><rootfiles><rootfile full-path="score.musicxml"/></rootfiles></container>"#;
+        let mxl = build_zip(&[
+            ("META-INF/container.xml", container),
+            ("score.musicxml", mxml),
+        ]);
+        let mxl_meta_json = engine.load_score(&mxl).expect(".mxl failed");
+        let mxl_meta: ScoreMetadata = serde_json::from_str(&mxl_meta_json).unwrap();
+        assert_eq!(mxl_meta.title, "MusicXML Waltz");
+    }
 }
