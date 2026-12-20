@@ -5,6 +5,7 @@ export class EngineBridge {
   private engine: ScoreEngine | null = null;
   private memory: WebAssembly.Memory | null = null;
   private synthJobId = 0;
+  private previewImageData: ImageData | null = null;
 
   async init(): Promise<void> {
     if (this.engine) return;
@@ -79,6 +80,21 @@ export class EngineBridge {
     return this.ensure().get_bpm_at_time(timeSec);
   }
 
+  renderFrameRgbaView(timeSec: number): { data: Uint8Array; width: number; height: number } {
+    const engine = this.ensure();
+    if (!this.memory) {
+      throw new Error('WASM memory not initialized');
+    }
+    engine.render_frame(timeSec);
+    const width = engine.frame_width();
+    const height = engine.frame_height();
+    const ptr = engine.frame_ptr();
+    const len = engine.frame_len();
+    // Fresh view in case WASM linear memory grew during render_frame
+    const data = new Uint8Array(this.memory.buffer, ptr, len);
+    return { data, width, height };
+  }
+
   renderFrameToCanvas(ctx: CanvasRenderingContext2D, timeSec: number): void {
     const engine = this.ensure();
     if (!this.memory) return;
@@ -89,13 +105,14 @@ export class EngineBridge {
       ctx.canvas.width = w;
       ctx.canvas.height = h;
     }
+    if (!this.previewImageData || this.previewImageData.width !== w || this.previewImageData.height !== h) {
+      this.previewImageData = ctx.createImageData(w, h);
+    }
     const ptr = engine.frame_ptr();
     const len = engine.frame_len();
-    // Always re-create view in case WASM memory grew during render
     const view = new Uint8ClampedArray(this.memory.buffer, ptr, len);
-    const imageData = ctx.createImageData(w, h);
-    imageData.data.set(view);
-    ctx.putImageData(imageData, 0, 0);
+    this.previewImageData.data.set(view);
+    ctx.putImageData(this.previewImageData, 0, 0);
   }
 
   resetAudioRender(sampleRate: number): void {

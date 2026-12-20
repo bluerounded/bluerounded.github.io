@@ -253,12 +253,26 @@ impl Default for ThemeId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayMode {
+    Page,
+    Scroll,
+}
+
+impl Default for DisplayMode {
+    fn default() -> Self {
+        Self::Page
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderConfig {
     pub width: u32,
     pub height: u32,
     pub theme: ThemeId,
+    pub display_mode: DisplayMode,
+    pub measures_per_screen: u32,
     pub staff_scale: f32,
     pub measure_spacing: f32,
     pub playhead_ratio: f32,
@@ -277,6 +291,8 @@ impl Default for RenderConfig {
             width: 1280,
             height: 720,
             theme: ThemeId::ConcertIvory,
+            display_mode: DisplayMode::Page,
+            measures_per_screen: 4,
             staff_scale: 1.0,
             measure_spacing: 1.0,
             playhead_ratio: 0.28,

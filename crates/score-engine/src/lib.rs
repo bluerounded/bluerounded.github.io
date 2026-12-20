@@ -19,6 +19,7 @@ pub struct ScoreEngine {
     config: RenderConfig,
     renderer: ScoreRenderer,
     audio: AudioEngine,
+    scene_version: u64,
 }
 
 impl Default for ScoreEngine {
@@ -42,6 +43,7 @@ impl ScoreEngine {
             config,
             renderer,
             audio: AudioEngine::new(),
+            scene_version: 0,
         }
     }
 
@@ -50,6 +52,7 @@ impl ScoreEngine {
         let layout = ScoreLayout::build(&score, &self.config);
         self.score = Some(score);
         self.layout = Some(layout);
+        self.scene_version = self.scene_version.wrapping_add(1);
         Ok(self.get_metadata())
     }
 
@@ -75,12 +78,14 @@ impl ScoreEngine {
             serde_json::from_str(config_json).map_err(|e| JsValue::from_str(&format!("Invalid config JSON: {e}")))?;
         cfg.width = cfg.width.clamp(240, 3840);
         cfg.height = cfg.height.clamp(240, 3840);
+        cfg.measures_per_screen = cfg.measures_per_screen.clamp(1, 12);
         cfg.staff_scale = cfg.staff_scale.clamp(0.6, 1.8);
         cfg.measure_spacing = cfg.measure_spacing.clamp(0.6, 2.0);
         cfg.playhead_ratio = cfg.playhead_ratio.clamp(0.14, 0.55);
         cfg.tempo_multiplier = cfg.tempo_multiplier.clamp(0.25, 3.0);
 
         self.config = cfg;
+        self.scene_version = self.scene_version.wrapping_add(1);
         self.renderer.ensure_size(self.config.width, self.config.height);
         if let Some(score) = &self.score {
             self.layout = Some(ScoreLayout::build(score, &self.config));
@@ -110,6 +115,7 @@ impl ScoreEngine {
             part.gm_program = gm_program.min(127);
         }
         if visibility_changed {
+            self.scene_version = self.scene_version.wrapping_add(1);
             self.layout = Some(ScoreLayout::build(score, &self.config));
         }
         Ok(())
@@ -203,7 +209,8 @@ impl ScoreEngine {
 
     pub fn render_frame(&mut self, time_sec: f64) {
         if let (Some(score), Some(layout)) = (&self.score, &self.layout) {
-            self.renderer.render_frame(score, layout, &self.config, time_sec);
+            self.renderer
+                .render_frame(score, layout, &self.config, time_sec, self.scene_version);
         } else {
             self.renderer.render_empty(&self.config);
         }
@@ -447,6 +454,24 @@ mod tests {
             }
             let bytes = std::fs::read(&p).unwrap();
             let mut engine = ScoreEngine::new();
+            let cfg = serde_json::json!({
+                "width": 1280, "height": 720,
+                "theme": "ConcertIvory",
+                "display_mode": "Scroll",
+                "measures_per_screen": 4,
+                "staff_scale": 1.0,
+                "measure_spacing": 1.0,
+                "playhead_ratio": 0.28,
+                "tempo_multiplier": 1.0,
+                "show_header": true,
+                "show_part_names": true,
+                "show_measure_numbers": true,
+                "show_active_highlight": true,
+                "show_progress_bar": true,
+                "show_dynamics": true
+            })
+            .to_string();
+            engine.set_config(&cfg).unwrap();
             engine.load_score(&bytes).expect(file);
             let layout = engine.layout.as_ref().unwrap();
             let score = engine.score.as_ref().unwrap();
@@ -678,5 +703,157 @@ mod tests {
         let mxl_meta_json = engine.load_score(&mxl).expect(".mxl failed");
         let mxl_meta: ScoreMetadata = serde_json::from_str(&mxl_meta_json).unwrap();
         assert_eq!(mxl_meta.title, "MusicXML Waltz");
+    }
+
+    #[test]
+    fn test_page_mode_layout_and_turn() {
+        let p = std::path::Path::new("../../public/samples/chamber-trio.mscz");
+        if !p.exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let mut engine = ScoreEngine::new();
+        engine.load_score(&bytes).expect("chamber-trio load failed");
+
+        for n in [2u32, 4u32, 6u32] {
+            let cfg = serde_json::json!({
+                "width": 1280, "height": 720,
+                "theme": "ConcertIvory",
+                "display_mode": "Page",
+                "measures_per_screen": n,
+                "staff_scale": 1.0,
+                "measure_spacing": 1.0,
+                "playhead_ratio": 0.28,
+                "tempo_multiplier": 1.0,
+                "show_header": true,
+                "show_part_names": true,
+                "show_measure_numbers": true,
+                "show_active_highlight": true,
+                "show_progress_bar": true,
+                "show_dynamics": true
+            })
+            .to_string();
+            engine.set_config(&cfg).unwrap();
+
+            let layout = engine.layout.as_ref().unwrap();
+            let total_measures = layout.measure_start_tick.len();
+            let expected_pages = (total_measures + n as usize - 1) / n as usize;
+            assert_eq!(layout.page_count, expected_pages, "n={n} page_count");
+            if n == 4 {
+                assert!(
+                    layout.measure_lead_pad[0] >= layout.staff_space * 3.8,
+                    "m1 lead_pad {} too narrow for time signature (sp={})",
+                    layout.measure_lead_pad[0],
+                    layout.staff_space
+                );
+            }
+
+            // Playhead X is monotonically increasing within every page
+            for page in 0..layout.page_count {
+                let (start_m, end_m) = layout.page_measure_range(page);
+                assert!(start_m < end_m);
+                let mut prev_x = -1.0f32;
+                let t_start = layout.measure_start_tick[start_m];
+                let t_end = if end_m < total_measures {
+                    layout.measure_start_tick[end_m]
+                } else {
+                    layout.measure_start_tick[end_m - 1] + layout.measure_duration_tick[end_m - 1]
+                };
+                for step in 0..20 {
+                    let tick = t_start as f64 + (t_end - t_start) as f64 * (step as f64 / 20.0);
+                    let x = layout.x_for_tick_f64(tick);
+                    assert!(
+                        x >= prev_x,
+                        "n={n} page={page} non-monotonic playhead at tick {tick}: {prev_x} -> {x}"
+                    );
+                    prev_x = x;
+                }
+            }
+
+            // Page turn jumps back to the left edge
+            let nu = n as usize;
+            if total_measures > nu {
+                assert!(
+                    layout.measure_beat1_x[nu] < layout.measure_beat1_x[nu - 1],
+                    "n={n} page turn did not reset X to left"
+                );
+            }
+
+            // All chord X coordinates stay inside their measure bounds
+            let score = engine.score.as_ref().unwrap();
+            for staff in &score.staves {
+                for (m_idx, measure) in staff.measures.iter().enumerate() {
+                    let left = layout.measure_x[m_idx];
+                    let right = left + layout.measure_w[m_idx];
+                    for ev in &measure.events {
+                        if let crate::model::StaffEvent::Chord { tick, .. } = ev {
+                            let nx = layout.note_x_clamped(m_idx, *tick);
+                            assert!(
+                                nx >= left && nx <= right,
+                                "n={n} m={m_idx} note_x_clamped {nx} out of [{left}, {right}]"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_page_mode_cache_and_render() {
+        let p = std::path::Path::new("../../public/samples/chamber-trio.mscz");
+        if !p.exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let mut engine = ScoreEngine::new();
+        engine.load_score(&bytes).expect("chamber-trio load failed");
+
+        let make_cfg = |measures: u32, theme: &str| {
+            serde_json::json!({
+                "width": 1280, "height": 720,
+                "theme": theme,
+                "display_mode": "Page",
+                "measures_per_screen": measures,
+                "staff_scale": 1.0,
+                "measure_spacing": 1.0,
+                "playhead_ratio": 0.28,
+                "tempo_multiplier": 1.0,
+                "show_header": true,
+                "show_part_names": true,
+                "show_measure_numbers": true,
+                "show_active_highlight": true,
+                "show_progress_bar": true,
+                "show_dynamics": true
+            })
+            .to_string()
+        };
+
+        engine.set_config(&make_cfg(4, "ConcertIvory")).unwrap();
+        engine.render_frame(0.1);
+        let p0_a = engine.frame_bytes_slice().to_vec();
+
+        // Moving playhead on same page (uses cached static page) produces different pixels
+        engine.render_frame(1.0);
+        let p0_b = engine.frame_bytes_slice().to_vec();
+        assert_ne!(p0_a, p0_b, "playhead movement should update rendered frame");
+
+        // Page turn to measure 5 produces a different page
+        let t_m5 = engine.get_measure_start_time(4) + 0.1;
+        engine.render_frame(t_m5);
+        let p1 = engine.frame_bytes_slice().to_vec();
+        assert_ne!(p0_a, p1, "page turn should render next set of measures");
+
+        // Changing measures_per_screen invalidates cache
+        engine.set_config(&make_cfg(2, "ConcertIvory")).unwrap();
+        engine.render_frame(0.1);
+        let p0_m2 = engine.frame_bytes_slice().to_vec();
+        assert_ne!(p0_a, p0_m2, "changing measures_per_screen should update frame");
+
+        // Changing theme invalidates cache
+        engine.set_config(&make_cfg(4, "MidnightScore")).unwrap();
+        engine.render_frame(0.1);
+        let p0_dark = engine.frame_bytes_slice().to_vec();
+        assert_ne!(p0_a, p0_dark, "changing theme should update frame");
     }
 }

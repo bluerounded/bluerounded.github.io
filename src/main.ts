@@ -580,6 +580,27 @@ function wireEvents(): void {
   });
 
   // Score settings
+  const measuresGroup = document.getElementById('measures-per-screen-group')!;
+  const spacingGroup = document.getElementById('measure-spacing-group')!;
+  const playheadGroup = document.getElementById('playhead-ratio-group')!;
+
+  const syncDisplayModeControls = () => {
+    const isPage = config.display_mode === 'Page';
+    measuresGroup.hidden = !isPage;
+    spacingGroup.hidden = isPage;
+    playheadGroup.hidden = isPage;
+  };
+  syncDisplayModeControls();
+
+  document.querySelectorAll<HTMLButtonElement>('[data-display-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      config.display_mode = btn.dataset.displayMode as 'Page' | 'Scroll';
+      document.querySelectorAll('[data-display-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+      syncDisplayModeControls();
+      applyConfigAndRender();
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>('[data-theme]').forEach((btn) => {
     btn.addEventListener('click', () => {
       config.theme = btn.dataset.theme as ThemeId;
@@ -603,6 +624,7 @@ function wireEvents(): void {
       applyConfigAndRender();
     });
   };
+  bindSlider('measures-per-screen-input', 'measures-per-screen-val', (v) => (config.measures_per_screen = Math.round(v)), (v) => String(Math.round(v)));
   bindSlider('staff-scale-input', 'staff-scale-val', (v) => (config.staff_scale = v), (v) => `${Math.round(v * 100)}%`);
   bindSlider('measure-spacing-input', 'measure-spacing-val', (v) => (config.measure_spacing = v), (v) => `${Math.round(v * 100)}%`);
   bindSlider('playhead-ratio-input', 'playhead-ratio-val', (v) => (config.playhead_ratio = v), (v) => `${Math.round(v * 100)}%`);

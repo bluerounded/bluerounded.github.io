@@ -1,5 +1,7 @@
 export type ThemeId = 'ConcertIvory' | 'StudioCrisp' | 'MidnightScore' | 'ClassicSepia';
 
+export type DisplayMode = 'Page' | 'Scroll';
+
 export type OrientationId = 'landscape' | 'portrait' | 'square' | 'classic' | 'custom';
 
 export type QualityId = 'standard' | 'high' | 'studio';
@@ -8,6 +10,8 @@ export interface RenderConfig {
   width: number;
   height: number;
   theme: ThemeId;
+  display_mode: DisplayMode;
+  measures_per_screen: number;
   staff_scale: number;
   measure_spacing: number;
   playhead_ratio: number;
@@ -117,6 +121,8 @@ export const DEFAULT_CONFIG: RenderConfig = {
   width: 1280,
   height: 720,
   theme: 'ConcertIvory',
+  display_mode: 'Page',
+  measures_per_screen: 4,
   staff_scale: 1.0,
   measure_spacing: 1.0,
   playhead_ratio: 0.28,

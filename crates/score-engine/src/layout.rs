@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::model::{ClefType, RenderConfig, Score, StaffEvent};
+use crate::model::{ClefType, DisplayMode, RenderConfig, Score, StaffEvent};
 
 #[derive(Debug, Clone)]
 pub struct TempoSegment {
@@ -38,6 +38,11 @@ pub struct VisibleAccidental {
 
 #[derive(Debug, Clone)]
 pub struct ScoreLayout {
+    pub display_mode: DisplayMode,
+    pub measures_per_screen: usize,
+    pub page_count: usize,
+    pub page_right_x: Vec<f32>,
+    pub measure_page: Vec<usize>,
     pub staff_space: f32,
     pub header_height: f32,
     pub footer_height: f32,
@@ -147,17 +152,21 @@ impl ScoreLayout {
         // Build measure geometry from reference staff (longest measure list)
         let measure_count = score.staves.iter().map(|s| s.measures.len()).max().unwrap_or(0);
         let px_per_quarter = staff_space * 6.4 * config.measure_spacing.clamp(0.6, 2.0);
+        let n_per_screen = config.measures_per_screen.clamp(1, 12) as usize;
 
-        let mut measure_x = Vec::with_capacity(measure_count);
-        let mut measure_w = Vec::with_capacity(measure_count);
-        let mut measure_lead_pad = Vec::with_capacity(measure_count);
-        let mut measure_beat1_x = Vec::with_capacity(measure_count);
+        let mut measure_x = vec![0.0f32; measure_count];
+        let mut measure_w = vec![0.0f32; measure_count];
+        let mut measure_lead_pad = vec![0.0f32; measure_count];
+        let mut measure_beat1_x = vec![0.0f32; measure_count];
         let mut measure_start_tick = Vec::with_capacity(measure_count);
         let mut measure_duration_tick = Vec::with_capacity(measure_count);
         let mut measure_key_sigs = Vec::with_capacity(measure_count);
         let mut measure_time_sigs = Vec::with_capacity(measure_count);
+        let mut measure_page = vec![0usize; measure_count];
 
-        let mut running_x = staff_space * 2.0; // slight lead-in after sticky margin
+        let mut raw_lead_pads = Vec::with_capacity(measure_count);
+        let mut raw_bodies = Vec::with_capacity(measure_count);
+
         let mut cur_key: i8 = 0;
         let mut cur_ts: (u32, u32) = (4, 4);
 
@@ -171,7 +180,6 @@ impl ScoreLayout {
             let dur_ticks = ref_measure.duration_ticks.max(1);
             let quarters = dur_ticks as f32 / score.division.max(1) as f32;
 
-            // Count max rhythmic density across all visible staves for breathing room
             let mut max_events = 0usize;
             for st in &score.staves {
                 if let Some(m) = st.measures.get(m_idx) {
@@ -181,10 +189,14 @@ impl ScoreLayout {
                     if let Some(ts) = m.time_sig {
                         cur_ts = ts;
                     }
-                    let count = m.events.iter().filter(|e| match e {
-                        StaffEvent::Chord { is_grace, .. } => !*is_grace,
-                        StaffEvent::Rest { .. } => true,
-                    }).count();
+                    let count = m
+                        .events
+                        .iter()
+                        .filter(|e| match e {
+                            StaffEvent::Chord { is_grace, .. } => !*is_grace,
+                            StaffEvent::Rest { .. } => true,
+                        })
+                        .count();
                     max_events = max_events.max(count);
                 }
             }
@@ -201,17 +213,79 @@ impl ScoreLayout {
             let base_w = quarters * px_per_quarter;
             let density_w = (max_events as f32) * staff_space * 2.6;
             let body_w = base_w.max(density_w).max(staff_space * 11.0);
-            let mw = body_w + lead_pad;
 
-            measure_x.push(running_x);
-            measure_w.push(mw);
-            measure_lead_pad.push(lead_pad);
-            measure_beat1_x.push(running_x + lead_pad);
+            raw_lead_pads.push(lead_pad);
+            raw_bodies.push(body_w);
             measure_start_tick.push(start_tick);
             measure_duration_tick.push(dur_ticks);
             measure_key_sigs.push(cur_key);
             measure_time_sigs.push(cur_ts);
-            running_x += mw;
+        }
+
+        let mut page_count = 1usize;
+        let mut page_right_x: Vec<f32> = Vec::new();
+        let total_width;
+
+        if config.display_mode == DisplayMode::Page && measure_count > 0 {
+            let right_pad = (w * 0.032).clamp(16.0, 48.0);
+            let page_avail_w = (w - left_margin - right_pad).max(120.0);
+            page_count = (measure_count + n_per_screen - 1) / n_per_screen;
+            page_right_x = Vec::with_capacity(page_count);
+
+            for p in 0..page_count {
+                let start_m = p * n_per_screen;
+                let end_m = (start_m + n_per_screen).min(measure_count);
+                let count_on_page = end_m - start_m;
+
+                let lead_sum: f32 = (start_m..end_m).map(|m| raw_lead_pads[m]).sum();
+                let body_sum: f32 = (start_m..end_m)
+                    .map(|m| raw_bodies[m])
+                    .sum::<f32>()
+                    .max(1.0);
+
+                let target_w = if count_on_page == n_per_screen {
+                    page_avail_w
+                } else {
+                    page_avail_w * (count_on_page as f32 / n_per_screen as f32).clamp(0.32, 1.0)
+                };
+                let max_lead_budget = target_w * 0.45;
+                let lead_scale = if lead_sum > max_lead_budget && lead_sum > 0.0 {
+                    max_lead_budget / lead_sum
+                } else {
+                    1.0
+                };
+                let body_avail = (target_w - lead_sum * lead_scale).max(1.0);
+                let body_scale = body_avail / body_sum;
+
+                let mut rx = left_margin;
+                for m in start_m..end_m {
+                    let lp = raw_lead_pads[m] * lead_scale;
+                    let mw = lp + raw_bodies[m] * body_scale;
+                    measure_x[m] = rx;
+                    measure_w[m] = mw;
+                    measure_lead_pad[m] = lp;
+                    measure_beat1_x[m] = rx + lp;
+                    measure_page[m] = p;
+                    rx += mw;
+                }
+                page_right_x.push(rx);
+            }
+            total_width = w;
+        } else {
+            // Scroll mode: continuous horizontal strip
+            let mut running_x = staff_space * 2.0;
+            for m_idx in 0..measure_count {
+                let lead_pad = raw_lead_pads[m_idx];
+                let mw = raw_bodies[m_idx] + lead_pad;
+                measure_x[m_idx] = running_x;
+                measure_w[m_idx] = mw;
+                measure_lead_pad[m_idx] = lead_pad;
+                measure_beat1_x[m_idx] = running_x + lead_pad;
+                measure_page[m_idx] = 0;
+                running_x += mw;
+            }
+            page_right_x.push(running_x);
+            total_width = running_x + staff_space * 4.0;
         }
 
         // Build tempo map
@@ -246,6 +320,11 @@ impl ScoreLayout {
         let visible_accidentals = build_visible_accidentals(score, &measure_key_sigs);
 
         Self {
+            display_mode: config.display_mode,
+            measures_per_screen: n_per_screen,
+            page_count,
+            page_right_x,
+            measure_page,
             staff_space,
             header_height,
             footer_height,
@@ -257,7 +336,7 @@ impl ScoreLayout {
             measure_beat1_x,
             measure_start_tick,
             measure_duration_tick,
-            total_width: running_x + staff_space * 4.0,
+            total_width,
             tempo_segments,
             division: score.division.max(1),
             beam_groups,
@@ -267,11 +346,40 @@ impl ScoreLayout {
         }
     }
 
+    pub fn page_measure_range(&self, page: usize) -> (usize, usize) {
+        let total = self.measure_x.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        if self.display_mode == DisplayMode::Scroll {
+            return (0, total);
+        }
+        let start = (page * self.measures_per_screen).min(total);
+        let end = (start + self.measures_per_screen).min(total);
+        (start, end)
+    }
+
     pub fn x_for_tick(&self, tick: u32) -> f32 {
         self.x_for_tick_f64(tick as f64)
     }
 
-    /// Continuous piecewise-linear tick -> X mapping with zero discontinuity at measure boundaries.
+    /// Notehead X position clamped cleanly inside its measure box in Page mode
+    /// so narrow measures (e.g. 10-12 measures/screen on mobile) never overflow barlines.
+    pub fn note_x_clamped(&self, m_idx: usize, tick: u32) -> f32 {
+        let raw_x = self.x_for_tick(tick);
+        if self.display_mode == DisplayMode::Page {
+            if let (Some(&mx), Some(&mw)) = (self.measure_x.get(m_idx), self.measure_w.get(m_idx)) {
+                let left_guard = (self.staff_space * 0.45).min(mw * 0.14);
+                let right_guard = (self.staff_space * 0.55).min(mw * 0.16);
+                return raw_x.clamp(mx + left_guard, (mx + mw - right_guard).max(mx + left_guard));
+            }
+        }
+        raw_x
+    }
+
+    /// Continuous piecewise-linear tick -> X mapping.
+    /// - Scroll mode: continuous across all measure boundaries.
+    /// - Page mode: continuous across measures on the same page, jumping cleanly to beat 1 on page turn.
     pub fn x_for_tick_f64(&self, tick: f64) -> f32 {
         if self.measure_start_tick.is_empty() {
             return 0.0;
@@ -286,10 +394,14 @@ impl ScoreLayout {
         let dur = self.measure_duration_tick[idx].max(1);
         let local_frac = ((tick - start as f64) / dur as f64).clamp(0.0, 1.0) as f32;
         let x0 = self.measure_beat1_x[idx];
-        let x1 = if idx + 1 < self.measure_beat1_x.len() {
+        let same_page_next = idx + 1 < self.measure_beat1_x.len()
+            && (self.display_mode == DisplayMode::Scroll
+                || self.measure_page[idx + 1] == self.measure_page[idx]);
+        let x1 = if same_page_next {
             self.measure_beat1_x[idx + 1]
         } else {
-            self.measure_x[idx] + self.measure_w[idx] - self.staff_space * 0.8
+            let guard = (self.staff_space * 0.55).min(self.measure_w[idx] * 0.12);
+            self.measure_x[idx] + self.measure_w[idx] - guard
         };
         x0 + local_frac * (x1 - x0)
     }

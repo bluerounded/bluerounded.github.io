@@ -159,6 +159,49 @@ export async function detectCodecPlan(settings: VideoExportSettings): Promise<De
   };
 }
 
+async function pickFastVideoConfig(
+  codec: string,
+  width: number,
+  height: number,
+  bitrate: number,
+  framerate: number
+): Promise<VideoEncoderConfig> {
+  const candidates: VideoEncoderConfig[] = [
+    { codec, width, height, bitrate, framerate, hardwareAcceleration: 'prefer-hardware', latencyMode: 'realtime' },
+    { codec, width, height, bitrate, framerate, hardwareAcceleration: 'prefer-hardware', latencyMode: 'quality' },
+    { codec, width, height, bitrate, framerate, hardwareAcceleration: 'no-preference', latencyMode: 'realtime' },
+    { codec, width, height, bitrate, framerate, latencyMode: 'quality' },
+  ];
+  for (const cfg of candidates) {
+    try {
+      const res = await VideoEncoder.isConfigSupported(cfg);
+      if (res.supported) return cfg;
+    } catch {
+      // try next
+    }
+  }
+  return { codec, width, height, bitrate, framerate };
+}
+
+function waitForEncoderDequeue(encoder: VideoEncoder | AudioEncoder): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      encoder.ondequeue = null;
+      resolve();
+    };
+    const timer = setTimeout(finish, 25);
+    encoder.ondequeue = finish;
+  });
+}
+
+function yieldToUi(): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
 function sanitizeFilename(title: string, ext: string): string {
   const base = title
     .toLowerCase()
@@ -266,14 +309,8 @@ export async function exportScoreVideo(
       },
     });
 
-    videoEncoder.configure({
-      codec: plan.videoCodec!,
-      width,
-      height,
-      bitrate,
-      framerate: fps,
-      latencyMode: 'quality',
-    });
+    const videoConfig = await pickFastVideoConfig(plan.videoCodec!, width, height, bitrate, fps);
+    videoEncoder.configure(videoConfig);
 
     const audioEncoder = new AudioEncoder({
       output: (chunk, meta) => {
@@ -292,11 +329,12 @@ export async function exportScoreVideo(
       bitrate: 160_000,
     });
 
-    // STAGE 1: Synthesize & encode audio in 1-second planar stereo chunks
+    // STAGE 1: Synthesize & encode audio in 4-second planar stereo chunks with time-based yielding
     const totalAudioFrames = Math.ceil(totalDuration * sampleRate);
     bridge.resetAudioRender(sampleRate);
     let audioCursor = 0;
-    const audioChunkFrames = sampleRate; // 1.0s per slice
+    const audioChunkFrames = sampleRate * 4;
+    let lastYieldMs = performance.now();
 
     while (audioCursor < totalAudioFrames) {
       if (signal.aborted) throw new Error('Export cancelled');
@@ -317,72 +355,97 @@ export async function exportScoreVideo(
       audioEncoder.encode(audioData);
       audioData.close();
 
-      while (audioEncoder.encodeQueueSize > 12) {
-        await new Promise<void>((r) => setTimeout(r, 8));
+      if (audioEncoder.encodeQueueSize > 12) {
+        await waitForEncoderDequeue(audioEncoder);
       }
 
       audioCursor += frames;
-      const pct = (audioCursor / totalAudioFrames) * 0.22;
-      onProgress({
-        stage: 'audio',
-        label: 'Synthesizing multi-instrument audio…',
-        progress: pct,
-        currentFrame: 0,
-        totalFrames,
-        renderFps: 0,
-        etaSeconds: 0,
-      });
-      await new Promise<void>((r) => setTimeout(r, 0));
+      const now = performance.now();
+      if (now - lastYieldMs >= 60 || audioCursor >= totalAudioFrames) {
+        const pct = (audioCursor / totalAudioFrames) * 0.18;
+        onProgress({
+          stage: 'audio',
+          label: 'Audio…',
+          progress: pct,
+          currentFrame: 0,
+          totalFrames,
+          renderFps: 0,
+          etaSeconds: 0,
+        });
+        await yieldToUi();
+        lastYieldMs = performance.now();
+      }
     }
 
     await audioEncoder.flush();
     audioEncoder.close();
 
-    // STAGE 2: Render & encode video frames faster-than-real-time
+    // STAGE 2: Fast direct RGBA VideoFrame encoding (bypassing 2D canvas readback when supported)
     const videoStart = performance.now();
+    lastYieldMs = videoStart;
     const frameDurUs = Math.round(1_000_000 / fps);
-    const keyframeInterval = Math.max(15, fps * 2);
+    const keyframeInterval = Math.max(24, fps * 2);
+    let useDirectRgba = true;
 
     for (let i = 0; i < totalFrames; i++) {
       if (signal.aborted) throw new Error('Export cancelled');
       if (encodeError) throw encodeError;
 
       const tSec = Math.min(i / fps, scoreDuration);
-      bridge.renderFrameToCanvas(ctx, tSec);
+      const timestamp = Math.round((i * 1_000_000) / fps);
+      let frame: VideoFrame;
 
-      const frame = new VideoFrame(canvas, {
-        timestamp: Math.round((i * 1_000_000) / fps),
-        duration: frameDurUs,
-      });
+      if (useDirectRgba) {
+        const rgba = bridge.renderFrameRgbaView(tSec);
+        try {
+          frame = new VideoFrame(rgba.data as BufferSource, {
+            format: 'RGBA',
+            codedWidth: rgba.width,
+            codedHeight: rgba.height,
+            timestamp,
+            duration: frameDurUs,
+          });
+        } catch {
+          useDirectRgba = false;
+          bridge.renderFrameToCanvas(ctx, tSec);
+          frame = new VideoFrame(canvas, { timestamp, duration: frameDurUs });
+        }
+      } else {
+        bridge.renderFrameToCanvas(ctx, tSec);
+        frame = new VideoFrame(canvas, { timestamp, duration: frameDurUs });
+      }
+
       videoEncoder.encode(frame, { keyFrame: i % keyframeInterval === 0 });
       frame.close();
 
-      // Backpressure guard so memory never spikes on 4K renders
-      if (videoEncoder.encodeQueueSize > 16) {
-        await new Promise<void>((r) => setTimeout(r, 10));
+      // Event-driven backpressure guard (no blind 10ms sleeps)
+      if (videoEncoder.encodeQueueSize > 24) {
+        await waitForEncoderDequeue(videoEncoder);
       }
 
-      if (i % 2 === 0 || i === totalFrames - 1) {
-        const elapsed = (performance.now() - videoStart) / 1000;
+      const now = performance.now();
+      if (now - lastYieldMs >= 80 || i === totalFrames - 1) {
+        const elapsed = (now - videoStart) / 1000;
         const renderFps = elapsed > 0.05 ? (i + 1) / elapsed : 0;
         const remaining = renderFps > 0 ? (totalFrames - i - 1) / renderFps : 0;
-        const pct = 0.22 + ((i + 1) / totalFrames) * 0.74;
+        const pct = 0.18 + ((i + 1) / totalFrames) * 0.78;
         onProgress({
           stage: 'video',
-          label: `Rendering frames (${plan.label})…`,
+          label: `Rendering (${plan.label})…`,
           progress: pct,
           currentFrame: i + 1,
           totalFrames,
           renderFps,
           etaSeconds: remaining,
         });
-        await new Promise<void>((r) => setTimeout(r, 0));
+        await yieldToUi();
+        lastYieldMs = performance.now();
       }
     }
 
     onProgress({
       stage: 'muxing',
-      label: 'Finalizing video container…',
+      label: 'Finalizing…',
       progress: 0.98,
       currentFrame: totalFrames,
       totalFrames,

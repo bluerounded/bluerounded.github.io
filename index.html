@@ -297,6 +297,22 @@
                 </div>
               </div>
 
+              <div class="field-group">
+                <label class="field-label">View</label>
+                <div class="segmented-row segmented-row-2" id="display-mode-group">
+                  <button class="seg-pill active" type="button" data-display-mode="Page">Page</button>
+                  <button class="seg-pill" type="button" data-display-mode="Scroll">Scroll</button>
+                </div>
+              </div>
+
+              <div class="slider-group" id="measures-per-screen-group">
+                <div class="slider-header">
+                  <label for="measures-per-screen-input">Measures</label>
+                  <span id="measures-per-screen-val" class="mono">4</span>
+                </div>
+                <input id="measures-per-screen-input" type="range" min="1" max="12" step="1" value="4" />
+              </div>
+
               <div class="slider-group">
                 <div class="slider-header">
                   <label for="staff-scale-input">Scale</label>
@@ -305,7 +321,7 @@
                 <input id="staff-scale-input" type="range" min="0.65" max="1.6" step="0.05" value="1.0" />
               </div>
 
-              <div class="slider-group">
+              <div class="slider-group" id="measure-spacing-group" hidden>
                 <div class="slider-header">
                   <label for="measure-spacing-input">Spacing</label>
                   <span id="measure-spacing-val" class="mono">100%</span>
@@ -313,7 +329,7 @@
                 <input id="measure-spacing-input" type="range" min="0.7" max="1.8" step="0.05" value="1.0" />
               </div>
 
-              <div class="slider-group">
+              <div class="slider-group" id="playhead-ratio-group" hidden>
                 <div class="slider-header">
                   <label for="playhead-ratio-input">Playhead</label>
                   <span id="playhead-ratio-val" class="mono">28%</span>
