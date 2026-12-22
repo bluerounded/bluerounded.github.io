@@ -62,6 +62,7 @@ struct PartRenderState {
     volume: f32,
     pan: f32,
     reverb_send: f32,
+    stem_gain: f32,
     synth: Option<Synthesizer>,
     events: Vec<PartMidiEvent>,
     cursor: usize,
@@ -337,9 +338,9 @@ impl AudioEngine {
             });
 
             let mut events = if expressive && !part.is_percussion {
-                build_expressive_events(score, p_idx, family, part.volume, &part_notes, mult, total_dur)
+                build_expressive_events(score, p_idx, family, &part_notes, mult, total_dur)
             } else {
-                build_raw_events(part.volume, &part_notes, mult)
+                build_raw_events(&part_notes, mult)
             };
 
             events.sort_by(|a, b| {
@@ -361,7 +362,9 @@ impl AudioEngine {
                         s.process_midi_message(channel, 0xB0, 32, part.bank_lsb as i32);
                         s.process_midi_message(channel, 0xC0, part.gm_program.min(127) as i32, 0);
                     }
-                    let vol_cc = (part.volume.clamp(0.0, 1.0) * 116.0).round() as i32;
+                    let vol_cc = ((part.volume.clamp(0.0, 1.3) * 0.90).sqrt() * 127.0)
+                        .round()
+                        .clamp(0.0, 127.0) as i32;
                     let pan_cc = (pan * 127.0).round() as i32;
                     s.process_midi_message(channel, 0xB0, 7, vol_cc);
                     s.process_midi_message(channel, 0xB0, 10, pan_cc);
@@ -390,6 +393,7 @@ impl AudioEngine {
                 volume: part.volume.clamp(0.0, 1.5),
                 pan,
                 reverb_send: family.reverb_send(),
+                stem_gain: if expressive { family.stem_gain() } else { 1.0 },
                 synth,
                 events,
                 cursor: 0,
@@ -475,9 +479,10 @@ impl AudioEngine {
                 }
 
                 let send = part.reverb_send;
+                let sg = part.stem_gain;
                 for i in 0..chunk {
-                    let l = part.buf_l[i];
-                    let r = part.buf_r[i];
+                    let l = part.buf_l[i] * sg;
+                    let r = part.buf_r[i] * sg;
                     dry_l[i] += l;
                     dry_r[i] += r;
                     send_l[i] += l * send;
@@ -510,7 +515,7 @@ impl AudioEngine {
     }
 }
 
-fn build_raw_events(part_vol: f32, notes: &[&SoundNote], mult: f64) -> Vec<PartMidiEvent> {
+fn build_raw_events(notes: &[&SoundNote], mult: f64) -> Vec<PartMidiEvent> {
     let mut events = Vec::with_capacity(notes.len() * 2);
     for sn in notes {
         let t_on = (sn.start_sec / mult).max(0.0);
@@ -520,9 +525,7 @@ fn build_raw_events(part_vol: f32, notes: &[&SoundNote], mult: f64) -> Vec<PartM
         } else {
             (raw_off - 0.015).max(t_on + 0.035)
         };
-        let vel = ((sn.velocity as f32) * part_vol.clamp(0.0, 1.5))
-            .round()
-            .clamp(1.0, 127.0) as u8;
+        let vel = sn.velocity.clamp(1, 127);
         events.push(PartMidiEvent {
             time_sec: t_on,
             kind: PartMidiKind::NoteOn {
@@ -544,7 +547,6 @@ fn build_expressive_events(
     score: &Score,
     part_index: usize,
     family: InstrumentFamily,
-    part_vol: f32,
     notes: &[&SoundNote],
     mult: f64,
     total_dur: f64,
@@ -561,12 +563,12 @@ fn build_expressive_events(
         | InstrumentFamily::BowedBass
         | InstrumentFamily::Woodwind
         | InstrumentFamily::Brass => {
-            build_continuous_instrument_events(family, part_vol, notes, &curve, mult)
+            build_continuous_instrument_events(family, notes, &curve, mult)
         }
         InstrumentFamily::PianoKeyboard => {
-            build_piano_events(score, part_index, part_vol, notes, &curve, mult, total_dur)
+            build_piano_events(score, part_index, notes, &curve, mult, total_dur)
         }
-        _ => build_macro_expression_events(part_vol, notes, &curve, mult, total_dur),
+        _ => build_macro_expression_events(notes, &curve, mult, total_dur),
     }
 }
 
@@ -592,7 +594,6 @@ fn deterministic_jitter(seed: usize) -> f64 {
 
 fn build_continuous_instrument_events(
     family: InstrumentFamily,
-    part_vol: f32,
     notes: &[&SoundNote],
     curve: &PartExpressionCurve,
     mult: f64,
@@ -732,8 +733,8 @@ fn build_continuous_instrument_events(
         } else {
             0.0
         };
-        let base_vel = ((0.68 + 0.24 * dyn_at_onset) * 108.0 + accent_vel) * part_vol.clamp(0.25, 1.25);
-        let note_vel = base_vel.round().clamp(52.0, 122.0) as u8;
+        let base_vel = (0.68 + 0.24 * dyn_at_onset) * 108.0 + accent_vel;
+        let note_vel = base_vel.round().clamp(68.0, 122.0) as u8;
 
         // Attack duration modeled on Helmholtz bow-catch / breath initiation physics
         let lowest_pitch = g.notes.iter().map(|n| n.midi_pitch).min().unwrap_or(60);
@@ -986,13 +987,12 @@ fn build_continuous_instrument_events(
 fn build_piano_events(
     score: &Score,
     part_index: usize,
-    part_vol: f32,
     notes: &[&SoundNote],
     curve: &PartExpressionCurve,
     mult: f64,
     total_dur: f64,
 ) -> Vec<PartMidiEvent> {
-    let mut events = build_macro_expression_events(part_vol, notes, curve, mult, total_dur);
+    let mut events = build_macro_expression_events(notes, curve, mult, total_dur);
 
     // Apply subtle piano chord micro-spread & top-voice melody weighting
     let mut i = 0;
@@ -1096,7 +1096,6 @@ fn build_piano_events(
 }
 
 fn build_macro_expression_events(
-    part_vol: f32,
     notes: &[&SoundNote],
     curve: &PartExpressionCurve,
     mult: f64,
@@ -1148,7 +1147,7 @@ fn build_macro_expression_events(
             0.0
         };
         let human = deterministic_jitter(i * 97 + sn.midi_pitch as usize) * 2.5;
-        let vel = ((sn.velocity as f32 + accent + human as f32) * part_vol.clamp(0.0, 1.5))
+        let vel = (sn.velocity as f32 + accent + human as f32)
             .round()
             .clamp(1.0, 127.0) as u8;
 

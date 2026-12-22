@@ -47,6 +47,18 @@ impl InstrumentFamily {
             Self::Other => 0.78,
         }
     }
+
+    pub(crate) fn stem_gain(self) -> f32 {
+        match self {
+            Self::BowedViolin => 1.35,
+            Self::BowedViola => 1.45,
+            Self::BowedCello => 1.75,
+            Self::BowedBass => 1.65,
+            Self::PianoKeyboard => 1.85,
+            Self::Percussion => 1.25,
+            _ => 1.35,
+        }
+    }
 }
 
 /// Zero-allocation Direct Form II Transposed stereo biquad filter.

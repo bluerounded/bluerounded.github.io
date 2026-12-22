@@ -123,12 +123,20 @@ function drumNote(pitch, cross = false) {
   return `<Note><pitch>${pitch}</pitch>${cross ? '<head>cross</head>' : ''}</Note>`;
 }
 
-function chord(dur, notes, dots = 0) {
+function chord(dur, notes, dots = 0, arts = []) {
   const ns = Array.isArray(notes) ? notes : [notes];
   const dotsTag = dots > 0 ? `<dots>${dots}</dots>` : '';
+  const artsTag = arts.map((a) => `<Articulation><subtype>${a}</subtype></Articulation>`).join('');
   const body = ns.map((n) => (typeof n === 'number' ? drumNote(n, [42, 44, 46, 49, 51].includes(n)) : n.startsWith('<Note') ? n : noteXml(n))).join('');
-  return `<Chord>${dotsTag}<durationType>${dur}</durationType>${body}</Chord>`;
+  return `<Chord>${dotsTag}<durationType>${dur}</durationType>${artsTag}${body}</Chord>`;
 }
+
+const dyn = (sub) => `<Dynamic><subtype>${sub}</subtype></Dynamic>`;
+const tempo = (bpm) => `<Tempo><tempo>${(bpm / 60).toFixed(4)}</tempo></Tempo>`;
+const slurStart = () => `<Spanner type="Slur"><Slur/><next><location><fractions>1/2</fractions></location></next></Spanner>`;
+const slurEnd = () => `<Spanner type="Slur"><prev><location><fractions>-1/2</fractions></location></prev></Spanner>`;
+const hairpinStart = (isCresc) => `<Spanner type="HairPin"><HairPin><subtype>${isCresc ? 0 : 1}</subtype></HairPin><next><location><measures>1</measures></location></next></Spanner>`;
+const hairpinEnd = () => `<Spanner type="HairPin"><prev><location><measures>-1</measures></location></prev></Spanner>`;
 
 function rest(dur, dots = 0) {
   const dotsTag = dots > 0 ? `<dots>${dots}</dots>` : '';
@@ -440,6 +448,99 @@ function buildBrassGroove() {
   saveMscz('brass-groove.mscz', 'brass-groove', xml);
 }
 
+// =========================================================================
+// 4. Violin & Cello Elegy (Expressive Duo, D minor, 4/4, 76 -> 84 -> 72 BPM, 16 measures)
+// =========================================================================
+function buildStringsDuo() {
+  const header0 = `<KeySig><concertKey>-1</concertKey></KeySig><TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>`;
+
+  const violinMeasures = [
+    // m.1-2: Rest so solo Cello opens unmasked
+    `${header0}${tempo(76)}${rest('whole')}`,
+    `${rest('whole')}`,
+    // m.3-4: Violin enters pp -> cresc -> mf -> dim phrase breath
+    `${dyn('pp')}${hairpinStart(true)}${slurStart()}${chord('half', 'A4', 0, ['articTenutoBelow'])}${chord('quarter', 'D5')}${chord('quarter', 'F5')}`,
+    `${hairpinEnd()}${dyn('mf')}${hairpinStart(false)}${slurEnd()}${chord('half', 'E5', 1)}${hairpinEnd()}${dyn('p')}${rest('quarter')}`,
+    // m.5-6: Lyrical dialogue & 2-measure mp -> f crescendo
+    `${dyn('mp')}${hairpinStart(true)}${slurStart()}${chord('quarter', 'F5')}${chord('eighth', 'G5')}${chord('eighth', 'A5')}${chord('half', 'G5')}`,
+    `${chord('quarter', 'F5')}${chord('quarter', 'E5')}${chord('quarter', 'D5')}${slurEnd()}${chord('quarter', 'E5')}${hairpinEnd()}`,
+    // m.7-8: Climax sfz A5 + dramatic fp crescendo swell whole note
+    `${tempo(84)}${dyn('sfz')}${chord('half', 'A5', 0, ['articAccentAbove'])}${dyn('f')}${slurStart()}${chord('quarter', 'G5')}${slurEnd()}${chord('quarter', 'F5')}`,
+    `${dyn('fp')}${hairpinStart(true)}${chord('whole', 'E5')}${hairpinEnd()}`,
+    // m.9-10: Crisp spiccato/staccato/marcato/accent interplay
+    `${dyn('f')}${chord('quarter', 'D5', 0, ['articMarcatoAbove'])}${chord('eighth', 'F5', 0, ['articStaccatoAbove'])}${chord('eighth', 'E5', 0, ['articStaccatoAbove'])}${chord('quarter', 'D5', 0, ['articStaccatoAbove'])}${chord('quarter', 'C#5', 0, ['articAccentAbove'])}`,
+    `${chord('quarter', 'D5', 0, ['articStaccatoAbove'])}${chord('quarter', 'A4', 0, ['articStaccatoAbove'])}${chord('quarter', 'Bb4', 0, ['articAccentAbove'])}${chord('quarter', 'A4', 0, ['articTenutoBelow'])}`,
+    // m.11-12: Broad slurred legato descent f -> dim -> mp + breath
+    `${dyn('f')}${hairpinStart(false)}${slurStart()}${chord('half', 'A5')}${chord('quarter', 'G5')}${chord('quarter', 'F5')}`,
+    `${chord('half', 'E5')}${slurEnd()}${chord('quarter', 'D5')}${hairpinEnd()}${dyn('mp')}${rest('quarter')}`,
+    // m.13-14: Tender recapitulation (72 BPM, p)
+    `${tempo(72)}${dyn('p')}${slurStart()}${chord('half', 'F4', 0, ['articTenutoBelow'])}${chord('quarter', 'A4')}${chord('quarter', 'D5')}`,
+    `${hairpinStart(false)}${chord('half', 'E5')}${chord('quarter', 'D5')}${slurEnd()}${chord('quarter', 'C#5')}${hairpinEnd()}`,
+    // m.15-16: 2-measure tied whole note morendo ending
+    `${dyn('pp')}${hairpinStart(false)}${chord('whole', noteXml('D5', 'start'))}`,
+    `${chord('whole', noteXml('D5', 'stop'))}${hairpinEnd()}`,
+  ];
+
+  const celloMeasures = [
+    // m.1-2: Solo Cello opens warmly in D minor with tenuto, slur, dim. & breath
+    `${header0}${dyn('p')}${slurStart()}${chord('half', 'D3', 0, ['articTenutoBelow'])}${chord('quarter', 'F3')}${chord('quarter', 'A3')}`,
+    `${hairpinStart(false)}${chord('half', 'G3')}${chord('quarter', 'F3')}${slurEnd()}${chord('quarter', 'E3')}${hairpinEnd()}`,
+    // m.3-4: Soft pedal under Violin entry + mutual phrase-end rest
+    `${dyn('pp')}${chord('whole', 'D3')}`,
+    `${chord('half', 'A2', 1)}${rest('quarter')}`,
+    // m.5-6: Warm ascending crescendo counter-melody
+    `${dyn('mp')}${hairpinStart(true)}${slurStart()}${chord('half', 'Bb2')}${chord('half', 'C3')}`,
+    `${chord('half', 'D3')}${slurEnd()}${chord('half', 'A2')}${hairpinEnd()}`,
+    // m.7-8: High singing D4 tenor cello climax + fp crescendo whole note
+    `${dyn('f')}${slurStart()}${chord('half', 'D4', 0, ['articTenutoAbove'])}${chord('quarter', 'Bb3')}${slurEnd()}${chord('quarter', 'G3')}`,
+    `${dyn('fp')}${hairpinStart(true)}${chord('whole', 'A2')}${hairpinEnd()}`,
+    // m.9-10: Marcato / staccato / accent rhythmic interplay
+    `${dyn('f')}${chord('quarter', 'D3', 0, ['articMarcatoBelow'])}${chord('quarter', 'A2', 0, ['articStaccatoBelow'])}${chord('quarter', 'Bb2', 0, ['articStaccatoBelow'])}${chord('quarter', 'A2', 0, ['articAccentBelow'])}`,
+    `${chord('eighth', 'D3', 0, ['articStaccatoBelow'])}${chord('eighth', 'F3', 0, ['articStaccatoBelow'])}${chord('quarter', 'G3', 0, ['articStaccatoBelow'])}${chord('quarter', 'G2', 0, ['articAccentBelow'])}${chord('quarter', 'A2', 0, ['articTenutoBelow'])}`,
+    // m.11-12: Slurred descent f -> dim -> mp + quarter rest breath
+    `${dyn('f')}${hairpinStart(false)}${slurStart()}${chord('half', 'D3')}${chord('quarter', 'Bb2')}${chord('quarter', 'G2')}`,
+    `${chord('half', 'A2')}${slurEnd()}${chord('quarter', 'A2')}${hairpinEnd()}${dyn('mp')}${rest('quarter')}`,
+    // m.13-14: Tender return (p)
+    `${dyn('p')}${slurStart()}${chord('half', 'Bb2', 0, ['articTenutoBelow'])}${chord('quarter', 'F3')}${chord('quarter', 'D3')}`,
+    `${hairpinStart(false)}${chord('half', 'A2')}${slurEnd()}${chord('half', 'A2')}${hairpinEnd()}`,
+    // m.15-16: 2-measure tied whole note morendo ending
+    `${dyn('pp')}${hairpinStart(false)}${chord('whole', noteXml('D3', 'start'))}`,
+    `${chord('whole', noteXml('D3', 'stop'))}${hairpinEnd()}`,
+  ];
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Division>480</Division>
+    <metaTag name="workTitle">Violin &amp; Cello Elegy</metaTag>
+    <metaTag name="subtitle">Andante espressivo in D Minor</metaTag>
+    <metaTag name="composer">Strings Showcase</metaTag>
+    <Part>
+      <Staff id="1"><defaultClef>G</defaultClef></Staff>
+      <trackName>Violin</trackName>
+      <Instrument id="violin">
+        <longName>Violin</longName>
+        <shortName>Vln.</shortName>
+        <Channel><program value="40"/><controller ctrl="7" value="104"/><controller ctrl="10" value="38"/></Channel>
+      </Instrument>
+    </Part>
+    <Part>
+      <Staff id="2"><defaultClef>F</defaultClef></Staff>
+      <trackName>Violoncello</trackName>
+      <Instrument id="violoncello">
+        <longName>Violoncello</longName>
+        <shortName>Vc.</shortName>
+        <Channel><program value="42"/><controller ctrl="7" value="110"/><controller ctrl="10" value="90"/></Channel>
+      </Instrument>
+    </Part>
+    <Staff id="1">${violinMeasures.map(m).join('')}</Staff>
+    <Staff id="2">${celloMeasures.map(m).join('')}</Staff>
+  </Score>
+</museScore>`;
+  saveMscz('strings-duo.mscz', 'strings-duo', xml);
+}
+
 buildChamberTrio();
 buildNocturne();
 buildBrassGroove();
+buildStringsDuo();

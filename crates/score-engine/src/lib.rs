@@ -437,6 +437,7 @@ mod tests {
             ("chamber-trio.mscz", 3, 16),
             ("nocturne-piano.mscz", 1, 12),
             ("brass-groove.mscz", 4, 12),
+            ("strings-duo.mscz", 2, 16),
         ] {
             let p = std::path::Path::new("../../public/samples").join(file);
             if !p.exists() {
@@ -1144,5 +1145,68 @@ mod tests {
         let muted = engine.render_audio_chunk(sr / 2);
         let muted_peak = muted.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         assert!(muted_peak < 1e-4, "expected silent output when muted, got {muted_peak}");
+    }
+
+    #[test]
+    fn test_strings_duo_expressive_showcase() {
+        let p = std::path::Path::new("../../public/samples/strings-duo.mscz");
+        if !p.exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let score = parser::parse_score(&bytes).expect("strings-duo parse failed");
+        assert_eq!(score.parts.len(), 2);
+        assert_eq!(score.parts[0].gm_program, 40); // Violin
+        assert_eq!(score.parts[1].gm_program, 42); // Cello
+        assert!(score.hairpins.len() >= 4, "expected >= 4 hairpins, got {}", score.hairpins.len());
+        assert!(score.dynamic_points.iter().any(|d| d.is_fp), "expected fp dynamic");
+        assert!(score.dynamic_points.iter().any(|d| d.is_sfz), "expected sfz dynamic");
+        assert!(score.sound_notes.iter().any(|n| n.articulation.staccato));
+        assert!(score.sound_notes.iter().any(|n| n.articulation.tenuto));
+        assert!(score.sound_notes.iter().any(|n| n.articulation.accent));
+        assert!(score.sound_notes.iter().any(|n| n.articulation.marcato));
+        assert!(score.sound_notes.iter().any(|n| n.articulation.slur_start));
+        assert!(score.sound_notes.iter().any(|n| n.articulation.slur_end));
+
+        let sf_path = std::path::Path::new("../../public/soundfonts/TimGM6mb.sf2");
+        if !sf_path.exists() {
+            return;
+        }
+        let sf_bytes = std::fs::read(sf_path).unwrap();
+        let mut engine = ScoreEngine::new();
+        engine.load_score(&bytes).unwrap();
+        engine.load_soundfont(&sf_bytes).unwrap();
+
+        let sr = 48_000usize;
+        engine.reset_audio_render(sr as u32);
+        // Render first 12s (covers m.1-2 solo Cello and m.3 Violin entry)
+        let n = sr * 12;
+        let pcm = engine.render_audio_chunk(n);
+        let (l, r) = pcm.split_at(n);
+
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        let peak = pcm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.12 && peak <= 0.99, "unexpected peak={peak}");
+
+        let rms = |a: usize, b: usize| -> f32 {
+            let sum: f64 = l[a..b]
+                .iter()
+                .zip(&r[a..b])
+                .map(|(x, y)| (*x as f64) * (*x as f64) + (*y as f64) * (*y as f64))
+                .sum();
+            (sum / ((b - a).max(1) * 2) as f64).sqrt() as f32
+        };
+
+        // Audible solo Cello opening (m.1 ~ 0.2s..2.8s)
+        let m1_rms = rms(sr / 5, sr * 28 / 10);
+        assert!(m1_rms > 0.015, "expected audible solo Cello opening, got {m1_rms}");
+
+        // Audible Violin entry in m.3 (~6.5s..9.5s)
+        let m3_rms = rms(sr * 65 / 10, sr * 95 / 10);
+        assert!(m3_rms > 0.015, "expected audible Violin entry in m.3, got {m3_rms}");
+
+        // Genuine stereo separation (Violin left, Cello right)
+        let stereo_diff: f64 = l.iter().zip(r.iter()).map(|(a, b)| (*a - *b).abs() as f64).sum::<f64>() / n as f64;
+        assert!(stereo_diff > 1e-3, "expected stereo separation, got {stereo_diff}");
     }
 }
