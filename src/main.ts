@@ -644,6 +644,23 @@ function wireEvents(): void {
   bindToggle('toggle-dynamics', (c) => (config.show_dynamics = c));
   bindToggle('toggle-clef-divider', (c) => (config.show_clef_divider = c));
 
+  const expressiveToggle = document.getElementById('toggle-expressive') as HTMLInputElement;
+  expressiveToggle.addEventListener('change', () => {
+    config.expressive_audio = expressiveToggle.checked;
+    applyConfigAndRender();
+    scheduleAudioResynth();
+  });
+
+  const reverbInput = document.getElementById('reverb-input') as HTMLInputElement;
+  const reverbVal = document.getElementById('reverb-val')!;
+  reverbInput.addEventListener('input', () => {
+    const v = Number(reverbInput.value);
+    config.reverb_amount = v;
+    reverbVal.textContent = `${Math.round(v * 100)}%`;
+    applyConfigAndRender();
+    scheduleAudioResynth();
+  });
+
   exportOpenBtn.addEventListener('click', () => void openExportModal());
 }
 

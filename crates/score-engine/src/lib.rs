@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod dsp;
 pub mod glyphs;
 pub mod layout;
 pub mod model;
@@ -83,6 +84,7 @@ impl ScoreEngine {
         cfg.measure_spacing = cfg.measure_spacing.clamp(0.6, 2.0);
         cfg.playhead_ratio = cfg.playhead_ratio.clamp(0.14, 0.55);
         cfg.tempo_multiplier = cfg.tempo_multiplier.clamp(0.25, 3.0);
+        cfg.reverb_amount = cfg.reverb_amount.clamp(0.0, 1.0);
 
         self.config = cfg;
         self.scene_version = self.scene_version.wrapping_add(1);
@@ -234,8 +236,13 @@ impl ScoreEngine {
 
     pub fn reset_audio_render(&mut self, sample_rate: u32) {
         if let Some(score) = &self.score {
-            self.audio
-                .reset_render(score, sample_rate, self.config.tempo_multiplier);
+            self.audio.reset_render(
+                score,
+                sample_rate,
+                self.config.tempo_multiplier,
+                self.config.expressive_audio,
+                self.config.reverb_amount,
+            );
         }
     }
 
@@ -902,5 +909,240 @@ mod tests {
                 "show_clef_divider toggle should change pixels in {mode} mode"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_expressive_markings_mscx_and_musicxml() {
+        let mscx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Division>480</Division>
+    <Part>
+      <Staff id="1"><defaultClef>F</defaultClef></Staff>
+      <trackName>Violoncello</trackName>
+      <Instrument id="cello"><Channel><program value="42"/></Channel></Instrument>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <Dynamic><subtype>p</subtype></Dynamic>
+          <Spanner type="HairPin"><HairPin><subtype>0</subtype></HairPin><next><location><measures>1</measures></location></next></Spanner>
+          <Spanner type="Slur"><Slur/><next><location><fractions>1/2</fractions></location></next></Spanner>
+          <Chord><durationType>quarter</durationType><Articulation><subtype>articTenutoBelow</subtype></Articulation><Note><pitch>48</pitch><tpc>14</tpc></Note></Chord>
+          <Chord><durationType>quarter</durationType><Articulation><subtype>articAccentBelow</subtype></Articulation><Note><pitch>50</pitch><tpc>16</tpc></Note></Chord>
+          <Spanner type="Slur"><prev><location><fractions>-1/2</fractions></location></prev></Spanner>
+          <Chord><durationType>quarter</durationType><Articulation><subtype>articStaccatoBelow</subtype></Articulation><Note><pitch>52</pitch><tpc>18</tpc></Note></Chord>
+          <Dynamic><subtype>sfz</subtype></Dynamic>
+          <Chord><durationType>quarter</durationType><Articulation><subtype>articMarcatoBelow</subtype></Articulation><Note><pitch>55</pitch><tpc>15</tpc></Note></Chord>
+          <Spanner type="HairPin"><prev><location><measures>-1</measures></location></prev></Spanner>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Spanner type="Pedal"><Pedal/><next><location><measures>1</measures></location></next></Spanner>
+          <Dynamic><subtype>fp</subtype></Dynamic>
+          <Chord><durationType>whole</durationType><Note><pitch>43</pitch><tpc>15</tpc></Note></Chord>
+          <Spanner type="Pedal"><prev><location><measures>-1</measures></location></prev></Spanner>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+
+        let score = parser::parse_score(mscx.as_bytes()).expect("mscx expressive parse failed");
+        assert_eq!(score.hairpins.len(), 1);
+        assert!(score.hairpins[0].is_crescendo);
+        assert_eq!(score.pedal_spans.len(), 1);
+        assert!(score.dynamic_points.iter().any(|d| d.is_sfz));
+        assert!(score.dynamic_points.iter().any(|d| d.is_fp));
+        assert!(score.sound_notes[0].articulation.tenuto);
+        assert!(score.sound_notes[0].articulation.slur_start);
+        assert!(score.sound_notes[1].articulation.accent);
+        assert!(score.sound_notes[2].articulation.staccato);
+        assert!(score.sound_notes[2].articulation.slur_end);
+        assert!(score.sound_notes[3].articulation.marcato);
+
+        let mxml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Violin</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <direction><direction-type><dynamics><pp/></dynamics></direction-type></direction>
+      <direction><direction-type><wedge type="crescendo"/></direction-type></direction>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type><notations><slur type="start"/><articulations><tenuto/></articulations></notations></note>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type><notations><slur type="stop"/><articulations><staccato/></articulations></notations></note>
+      <direction><direction-type><wedge type="stop"/></direction-type></direction>
+      <direction><direction-type><dynamics><ff/></dynamics></direction-type></direction>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>4</duration><type>half</type><notations><articulations><accent/></articulations></notations></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let mx = parser::parse_score(mxml.as_bytes()).expect("musicxml expressive parse failed");
+        assert_eq!(mx.hairpins.len(), 1);
+        assert!(mx.hairpins[0].is_crescendo);
+        assert_eq!(mx.dynamic_points.len(), 2);
+        assert!(mx.sound_notes[0].articulation.slur_start);
+        assert!(mx.sound_notes[0].articulation.tenuto);
+        assert!(mx.sound_notes[1].articulation.slur_end);
+        assert!(mx.sound_notes[1].articulation.staccato);
+        assert!(mx.sound_notes[2].articulation.accent);
+    }
+
+    #[test]
+    fn test_expressive_cello_and_violin_dynamics_and_note_ending() {
+        let sf_path = std::path::Path::new("../../public/soundfonts/TimGM6mb.sf2");
+        if !sf_path.exists() {
+            return;
+        }
+        let sf_bytes = std::fs::read(sf_path).unwrap();
+
+        // Solo Cello: 4-beat sustained G3 crescendo (pp -> ff), then 4-beat sustained D3 ending phrase
+        let score_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Division>480</Division>
+    <Part>
+      <Staff id="1"><defaultClef>F</defaultClef></Staff>
+      <trackName>Violoncello</trackName>
+      <Instrument id="cello"><longName>Cello</longName><Channel><program value="42"/></Channel></Instrument>
+    </Part>
+    <Part>
+      <Staff id="2"><defaultClef>G</defaultClef></Staff>
+      <trackName>Violin</trackName>
+      <Instrument id="violin"><longName>Violin</longName><Channel><program value="40"/></Channel></Instrument>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <Tempo><tempo>1.0</tempo></Tempo>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Dynamic><subtype>pp</subtype></Dynamic>
+          <Spanner type="HairPin"><HairPin><subtype>0</subtype></HairPin><next><location><measures>1</measures></location></next></Spanner>
+          <Chord><durationType>whole</durationType><Note><pitch>55</pitch><tpc>15</tpc></Note></Chord>
+          <Spanner type="HairPin"><prev><location><measures>-1</measures></location></prev></Spanner>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Dynamic><subtype>f</subtype></Dynamic>
+          <Chord><durationType>whole</durationType><Note><pitch>50</pitch><tpc>16</tpc></Note></Chord>
+        </voice>
+      </Measure>
+    </Staff>
+    <Staff id="2">
+      <Measure>
+        <voice>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <Dynamic><subtype>pp</subtype></Dynamic>
+          <Spanner type="HairPin"><HairPin><subtype>0</subtype></HairPin><next><location><measures>1</measures></location></next></Spanner>
+          <Chord><durationType>whole</durationType><Note><pitch>67</pitch><tpc>15</tpc></Note></Chord>
+          <Spanner type="HairPin"><prev><location><measures>-1</measures></location></prev></Spanner>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Dynamic><subtype>f</subtype></Dynamic>
+          <Chord><durationType>whole</durationType><Note><pitch>62</pitch><tpc>16</tpc></Note></Chord>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+
+        let sr = 48_000usize;
+        let rms = |l: &[f32], r: &[f32]| -> f32 {
+            let sum: f64 = l.iter().zip(r.iter()).map(|(a, b)| (*a as f64) * (*a as f64) + (*b as f64) * (*b as f64)).sum();
+            (sum / (l.len().max(1) * 2) as f64).sqrt() as f32
+        };
+
+        let mut engine = ScoreEngine::new();
+        engine.load_score(score_xml.as_bytes()).unwrap();
+        engine.load_soundfont(&sf_bytes).unwrap();
+
+        // Render expressive (8s score + 1.2s reverb tail)
+        engine.reset_audio_render(sr as u32);
+        let total = (9.2 * sr as f64) as usize;
+        let expr_pcm = engine.render_audio_chunk(total);
+        let (el, er) = expr_pcm.split_at(total);
+
+        assert!(expr_pcm.iter().all(|s| s.is_finite()));
+        let peak = expr_pcm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.05 && peak <= 0.99, "unexpected peak={peak}");
+
+        // 1. Genuine stereo (chamber spread + stereo hall reverb)
+        let stereo_diff: f64 = el.iter().zip(er.iter()).take(sr * 4).map(|(a, b)| (*a - *b).abs() as f64).sum::<f64>() / (sr * 4) as f64;
+        assert!(stereo_diff > 1e-4, "expected genuine stereo spread, got {stereo_diff}");
+
+        // 2. Smooth Helmholtz bow attack: first 25ms RMS < 0.25s..0.55s RMS
+        let attack_rms = rms(&el[0..sr / 40], &er[0..sr / 40]);
+        let settled_rms = rms(&el[sr / 4..sr * 11 / 20], &er[sr / 4..sr * 11 / 20]);
+        assert!(
+            attack_rms < settled_rms,
+            "expected smooth bow attack buildup ({attack_rms} < {settled_rms})"
+        );
+
+        // 3. Mid-note crescendo on measure 1 (0..4s): second half louder than first quarter
+        let q1_rms = rms(&el[sr / 10..sr], &er[sr / 10..sr]);
+        let h2_rms = rms(&el[sr * 2..sr * 38 / 10], &er[sr * 2..sr * 38 / 10]);
+        assert!(
+            h2_rms > q1_rms * 1.25,
+            "expected mid-note crescendo swell ({h2_rms} > 1.25 * {q1_rms})"
+        );
+
+        // 4. End-of-note bow taper on final note (4..8s): final 15% quieter than mid sustain
+        let m2_mid_rms = rms(&el[sr * 5..sr * 6], &er[sr * 5..sr * 6]);
+        let m2_end_rms = rms(&el[sr * 74 / 10..sr * 8], &er[sr * 74 / 10..sr * 8]);
+        assert!(
+            m2_end_rms < m2_mid_rms * 0.65,
+            "expected bowed-string end-of-note taper ({m2_end_rms} < 0.65 * {m2_mid_rms})"
+        );
+
+        // 5. Concert hall reverb tail rings smoothly past note end (8.15s..8.55s) and exceeds dry release
+        let tail_rms = rms(&el[sr * 815 / 100..sr * 855 / 100], &er[sr * 815 / 100..sr * 855 / 100]);
+        assert!(tail_rms > 0.00015, "expected natural hall reverb tail, got {tail_rms}");
+        let dry_cfg = serde_json::json!({
+            "width": 1280, "height": 720, "theme": "ConcertIvory",
+            "display_mode": "Page", "measures_per_screen": 4,
+            "staff_scale": 1.0, "measure_spacing": 1.0, "playhead_ratio": 0.28,
+            "tempo_multiplier": 1.0, "show_header": true, "show_part_names": true,
+            "show_measure_numbers": true, "show_active_highlight": true,
+            "show_progress_bar": true, "show_dynamics": true, "show_clef_divider": false,
+            "expressive_audio": true, "reverb_amount": 0.0
+        }).to_string();
+        engine.set_config(&dry_cfg).unwrap();
+        engine.reset_audio_render(sr as u32);
+        let dry_pcm = engine.render_audio_chunk(total);
+        let (dl, dr) = dry_pcm.split_at(total);
+        let dry_tail_rms = rms(&dl[sr * 815 / 100..sr * 855 / 100], &dr[sr * 815 / 100..sr * 855 / 100]);
+        assert!(
+            tail_rms > dry_tail_rms * 1.25,
+            "expected hall reverb tail ({tail_rms}) > 1.25 * dry tail ({dry_tail_rms})"
+        );
+
+        // 6. Expressive vs Raw produces measurably different audio
+        let raw_cfg = serde_json::json!({
+            "width": 1280, "height": 720, "theme": "ConcertIvory",
+            "display_mode": "Page", "measures_per_screen": 4,
+            "staff_scale": 1.0, "measure_spacing": 1.0, "playhead_ratio": 0.28,
+            "tempo_multiplier": 1.0, "show_header": true, "show_part_names": true,
+            "show_measure_numbers": true, "show_active_highlight": true,
+            "show_progress_bar": true, "show_dynamics": true, "show_clef_divider": false,
+            "expressive_audio": false, "reverb_amount": 0.0
+        }).to_string();
+        engine.set_config(&raw_cfg).unwrap();
+        engine.reset_audio_render(sr as u32);
+        let raw_pcm = engine.render_audio_chunk(sr * 2);
+        let diff: f64 = expr_pcm.iter().take(sr * 2).zip(raw_pcm.iter().take(sr * 2)).map(|(a, b)| (*a - *b).abs() as f64).sum::<f64>() / (sr * 2) as f64;
+        assert!(diff > 1e-3, "expected expressive audio to differ from raw MIDI");
+
+        // 7. Muting both parts yields silence
+        engine.set_part_settings(0, true, true, 0.8, 42).unwrap();
+        engine.set_part_settings(1, true, true, 0.8, 40).unwrap();
+        engine.reset_audio_render(sr as u32);
+        let muted = engine.render_audio_chunk(sr / 2);
+        let muted_peak = muted.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(muted_peak < 1e-4, "expected silent output when muted, got {muted_peak}");
     }
 }

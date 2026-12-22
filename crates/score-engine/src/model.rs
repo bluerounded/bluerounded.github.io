@@ -120,6 +120,19 @@ pub enum BarlineType {
     RepeatBoth,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteArticulation {
+    pub staccato: bool,
+    pub staccatissimo: bool,
+    pub tenuto: bool,
+    pub accent: bool,
+    pub marcato: bool,
+    pub slur_start: bool,
+    pub slur_in: bool,
+    pub slur_end: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteEvent {
     pub midi_pitch: u8,
@@ -131,6 +144,8 @@ pub struct NoteEvent {
     pub tie_stop: bool,
     pub velocity: u8,
     pub is_percussion_cross: bool,
+    #[serde(default)]
+    pub articulation: NoteArticulation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +216,32 @@ pub struct TempoEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hairpin {
+    pub part_index: usize,
+    pub staff_index: usize,
+    pub start_tick: u32,
+    pub end_tick: u32,
+    pub is_crescendo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicPoint {
+    pub part_index: usize,
+    pub staff_index: usize,
+    pub tick: u32,
+    pub level: f32,
+    pub is_fp: bool,
+    pub is_sfz: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PedalSpan {
+    pub part_index: usize,
+    pub start_tick: u32,
+    pub end_tick: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SoundNote {
     pub start_tick: u32,
     pub end_tick: u32,
@@ -212,6 +253,8 @@ pub struct SoundNote {
     pub diatonic_pos: i32,
     pub velocity: u8,
     pub is_percussion: bool,
+    #[serde(default)]
+    pub articulation: NoteArticulation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +280,12 @@ pub struct Score {
     pub total_seconds: f64,
     pub sound_notes: Vec<SoundNote>,
     pub ties: Vec<TieLink>,
+    #[serde(default)]
+    pub hairpins: Vec<Hairpin>,
+    #[serde(default)]
+    pub dynamic_points: Vec<DynamicPoint>,
+    #[serde(default)]
+    pub pedal_spans: Vec<PedalSpan>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +333,8 @@ pub struct RenderConfig {
     pub show_progress_bar: bool,
     pub show_dynamics: bool,
     pub show_clef_divider: bool,
+    pub expressive_audio: bool,
+    pub reverb_amount: f32,
 }
 
 impl Default for RenderConfig {
@@ -305,6 +356,8 @@ impl Default for RenderConfig {
             show_progress_bar: true,
             show_dynamics: true,
             show_clef_divider: false,
+            expressive_audio: true,
+            reverb_amount: 0.35,
         }
     }
 }

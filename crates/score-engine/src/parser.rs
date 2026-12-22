@@ -5,8 +5,8 @@ use roxmltree::{Document, Node};
 use zip::ZipArchive;
 
 use crate::model::{
-    BarlineType, ClefType, DurationType, Measure, NoteEvent, Part, Score, SoundNote, Staff,
-    StaffEvent, TempoEvent, TieLink,
+    BarlineType, ClefType, DurationType, DynamicPoint, Hairpin, Measure, NoteArticulation,
+    NoteEvent, Part, PedalSpan, Score, SoundNote, Staff, StaffEvent, TempoEvent, TieLink,
 };
 
 pub fn parse_score(bytes: &[u8]) -> Result<Score, String> {
@@ -349,6 +349,9 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
     // Parse <Staff> elements directly under <Score>
     let mut staves: Vec<Staff> = Vec::new();
     let mut tempo_events: Vec<TempoEvent> = Vec::new();
+    let mut hairpins: Vec<Hairpin> = Vec::new();
+    let mut dynamic_points: Vec<DynamicPoint> = Vec::new();
+    let mut pedal_spans: Vec<PedalSpan> = Vec::new();
     let mut total_ticks: u32 = 0;
 
     for (s_idx, staff_node) in score_node.children().filter(|n| n.has_tag_name("Staff")).enumerate() {
@@ -384,6 +387,9 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
         let mut measure_start_tick: u32 = 0;
         let mut saw_first_clef = false;
         let mut measures: Vec<Measure> = Vec::new();
+        let mut open_hairpin: HashMap<u8, (u32, bool)> = HashMap::new();
+        let mut open_pedal: HashMap<u8, u32> = HashMap::new();
+        let mut open_slurs: HashMap<u8, usize> = HashMap::new();
 
         for (m_idx, m_node) in staff_node.children().filter(|n| n.has_tag_name("Measure")).enumerate() {
             let mut m_time_sig: Option<(u32, u32)> = None;
@@ -425,6 +431,8 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
                 let mut cursor: u32 = 0;
                 // Active tuplet ratio stack: (normal_notes, actual_notes)
                 let mut tuplet_stack: Vec<(u32, u32)> = Vec::new();
+                let mut pending_slur_start = false;
+                let mut pending_slur_end = false;
 
                 for item in items {
                     let tag = item.tag_name().name();
@@ -475,8 +483,87 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
                         "Dynamic" => {
                             let subtype = child_text(&item, "subtype").unwrap_or("mf").trim();
                             let vel = dynamic_to_velocity(subtype);
+                            let (level, is_fp, is_sfz) = dynamic_to_level(subtype);
                             active_velocity = vel;
-                            dynamics.push((measure_start_tick + cursor, subtype.to_string(), vel));
+                            let tick = measure_start_tick + cursor;
+                            dynamics.push((tick, subtype.to_string(), vel));
+                            dynamic_points.push(DynamicPoint {
+                                part_index: clamped_part_idx,
+                                staff_index: s_idx,
+                                tick,
+                                level,
+                                is_fp,
+                                is_sfz,
+                            });
+                        }
+                        "Spanner" => {
+                            let sp_type = item.attribute("type").unwrap_or("");
+                            let tick = measure_start_tick + cursor;
+                            let is_start = item.children().any(|n| {
+                                n.has_tag_name("HairPin")
+                                    || n.has_tag_name("Pedal")
+                                    || n.has_tag_name("Slur")
+                                    || n.has_tag_name("next")
+                            });
+                            let is_end = item.children().any(|n| n.has_tag_name("prev"));
+
+                            match sp_type {
+                                "HairPin" => {
+                                    if is_end {
+                                        if let Some((st, cresc)) = open_hairpin.remove(&voice_idx) {
+                                            if tick > st {
+                                                hairpins.push(Hairpin {
+                                                    part_index: clamped_part_idx,
+                                                    staff_index: s_idx,
+                                                    start_tick: st,
+                                                    end_tick: tick,
+                                                    is_crescendo: cresc,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if is_start {
+                                        let is_cresc = item
+                                            .children()
+                                            .find(|n| n.has_tag_name("HairPin"))
+                                            .map(|hp| {
+                                                let s = child_text(&hp, "subtype")
+                                                    .unwrap_or("")
+                                                    .trim()
+                                                    .to_ascii_lowercase();
+                                                !(s == "1" || s.contains("dim") || s.contains("decresc"))
+                                            })
+                                            .unwrap_or(true);
+                                        open_hairpin.insert(voice_idx, (tick, is_cresc));
+                                    }
+                                }
+                                "Pedal" => {
+                                    if is_end {
+                                        if let Some(st) = open_pedal.remove(&voice_idx) {
+                                            if tick > st {
+                                                pedal_spans.push(PedalSpan {
+                                                    part_index: clamped_part_idx,
+                                                    start_tick: st,
+                                                    end_tick: tick,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if is_start {
+                                        open_pedal.insert(voice_idx, tick);
+                                    }
+                                }
+                                "Slur" => {
+                                    if is_end {
+                                        pending_slur_end = true;
+                                    }
+                                    if is_start {
+                                        pending_slur_start = true;
+                                        *open_slurs.entry(voice_idx).or_insert(0) += 1;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                         "BarLine" => {
                             let sub = child_text(&item, "subtype").unwrap_or("");
@@ -581,6 +668,50 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
                                 _ => 0,
                             };
 
+                            let mut chord_art = NoteArticulation::default();
+                            for child in item.children() {
+                                if child.has_tag_name("Articulation") {
+                                    let sub = child_text(&child, "subtype")
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_ascii_lowercase();
+                                    if sub.contains("staccatissimo") {
+                                        chord_art.staccatissimo = true;
+                                    } else if sub.contains("staccato") {
+                                        chord_art.staccato = true;
+                                    } else if sub.contains("tenuto") {
+                                        chord_art.tenuto = true;
+                                    } else if sub.contains("marcato") {
+                                        chord_art.marcato = true;
+                                    } else if sub.contains("accent") || sub.contains("sforzato") {
+                                        chord_art.accent = true;
+                                    }
+                                } else if child.has_tag_name("Spanner")
+                                    && child.attribute("type") == Some("Slur")
+                                {
+                                    if child.children().any(|n| n.has_tag_name("prev")) {
+                                        pending_slur_end = true;
+                                    }
+                                    if child
+                                        .children()
+                                        .any(|n| n.has_tag_name("Slur") || n.has_tag_name("next"))
+                                    {
+                                        pending_slur_start = true;
+                                        *open_slurs.entry(voice_idx).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                            let cur_open = open_slurs.get(&voice_idx).copied().unwrap_or(0);
+                            chord_art.slur_start = pending_slur_start;
+                            chord_art.slur_end = pending_slur_end;
+                            chord_art.slur_in = cur_open > 0 || pending_slur_start || pending_slur_end;
+                            if pending_slur_end {
+                                let cnt = open_slurs.entry(voice_idx).or_insert(0);
+                                *cnt = cnt.saturating_sub(1);
+                            }
+                            pending_slur_start = false;
+                            pending_slur_end = false;
+
                             let is_perc = parts[clamped_part_idx].is_percussion;
                             let mut notes: Vec<NoteEvent> = Vec::new();
                             for n_node in item.children().filter(|n| n.has_tag_name("Note")) {
@@ -631,6 +762,7 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
                                     tie_stop,
                                     velocity: note_vel,
                                     is_percussion_cross: is_perc_cross,
+                                    articulation: chord_art,
                                 });
                             }
 
@@ -691,6 +823,29 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
             }
         }
 
+        for (_, (st, cresc)) in open_hairpin.drain() {
+            let end_tick = measure_start_tick.max(st.saturating_add(division.saturating_mul(8)));
+            if end_tick > st {
+                hairpins.push(Hairpin {
+                    part_index: clamped_part_idx,
+                    staff_index: s_idx,
+                    start_tick: st,
+                    end_tick,
+                    is_crescendo: cresc,
+                });
+            }
+        }
+        for (_, st) in open_pedal.drain() {
+            let end_tick = measure_start_tick.max(st.saturating_add(division.saturating_mul(4)));
+            if end_tick > st {
+                pedal_spans.push(PedalSpan {
+                    part_index: clamped_part_idx,
+                    start_tick: st,
+                    end_tick,
+                });
+            }
+        }
+
         total_ticks = total_ticks.max(measure_start_tick);
         staves.push(Staff {
             id: sid,
@@ -721,6 +876,10 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
         dedup_tempos.insert(0, TempoEvent { tick: 0, bpm: initial_bpm });
     }
 
+    hairpins.sort_by_key(|h| (h.part_index, h.start_tick));
+    dynamic_points.sort_by_key(|d| (d.part_index, d.tick));
+    pedal_spans.sort_by_key(|p| (p.part_index, p.start_tick));
+
     let (sound_notes, ties) = resolve_sound_notes_and_ties(&staves, &parts, division, &dedup_tempos);
     let total_seconds = tick_to_sec_raw(total_ticks, division, &dedup_tempos);
 
@@ -736,6 +895,9 @@ pub fn parse_mscx_xml(xml: &str) -> Result<Score, String> {
         total_seconds,
         sound_notes,
         ties,
+        hairpins,
+        dynamic_points,
+        pedal_spans,
     })
 }
 
@@ -847,6 +1009,11 @@ fn resolve_sound_notes_and_ties(
                                 });
                                 prev.end_tick = prev.end_tick.max(note_end_tick);
                                 prev.end_sec = prev.end_sec.max(end_sec);
+                                // Preserve attack flags from start; inherit release/staccato/slur_end from end
+                                prev.articulation.staccato |= n.articulation.staccato;
+                                prev.articulation.staccatissimo |= n.articulation.staccatissimo;
+                                prev.articulation.slur_end = n.articulation.slur_end;
+                                prev.articulation.slur_in |= n.articulation.slur_in;
                                 if n.tie_start {
                                     open_ties.insert(key, sn_idx);
                                 }
@@ -866,6 +1033,7 @@ fn resolve_sound_notes_and_ties(
                             diatonic_pos: n.diatonic_pos,
                             velocity: n.velocity,
                             is_percussion: is_perc,
+                            articulation: n.articulation,
                         });
                         if !is_perc && n.tie_start {
                             open_ties.insert(key, sn_idx);
@@ -977,6 +1145,24 @@ fn dynamic_to_velocity(sub: &str) -> u8 {
         "ffff" => 127,
         "fp" | "sf" | "sfz" | "fz" => 108,
         _ => 84,
+    }
+}
+
+fn dynamic_to_level(sub: &str) -> (f32, bool, bool) {
+    match sub.trim().to_ascii_lowercase().as_str() {
+        "pppp" => (0.18, false, false),
+        "ppp" => (0.26, false, false),
+        "pp" => (0.36, false, false),
+        "p" => (0.48, false, false),
+        "mp" => (0.60, false, false),
+        "mf" => (0.72, false, false),
+        "f" => (0.84, false, false),
+        "ff" => (0.93, false, false),
+        "fff" => (0.98, false, false),
+        "ffff" => (1.0, false, false),
+        "fp" => (0.86, true, false),
+        "sf" | "sfz" | "sffz" | "fz" | "rfz" => (0.94, false, true),
+        _ => (0.70, false, false),
     }
 }
 
@@ -1103,6 +1289,9 @@ fn parse_musicxml_partwise(doc: &Document) -> Result<Score, String> {
     const TARGET_DIV: u32 = 480;
     let mut staves: Vec<Staff> = Vec::new();
     let mut tempo_events: Vec<TempoEvent> = Vec::new();
+    let mut hairpins: Vec<Hairpin> = Vec::new();
+    let mut dynamic_points: Vec<DynamicPoint> = Vec::new();
+    let mut pedal_spans: Vec<PedalSpan> = Vec::new();
     let mut total_ticks: u32 = 0;
 
     for (raw_p_idx, part_node) in root.children().filter(|n| n.has_tag_name("part")).enumerate() {
@@ -1170,6 +1359,9 @@ fn parse_musicxml_partwise(doc: &Document) -> Result<Score, String> {
         let mut active_velocity: u8 = 84;
         let mut measure_start_tick: u32 = 0;
         let mut saw_initial_clef = vec![false; num_staves];
+        let mut open_wedge: Option<(u32, usize, bool)> = None;
+        let mut open_pedal: Option<u32> = None;
+        let mut open_slurs: HashMap<(usize, u8), usize> = HashMap::new();
 
         for (m_idx, m_node) in part_node.children().filter(|n| n.has_tag_name("measure")).enumerate() {
             let mut cursor_ticks: i64 = 0;
@@ -1237,22 +1429,87 @@ fn parse_musicxml_partwise(doc: &Document) -> Result<Score, String> {
                                 });
                             }
                         }
+                        let dir_tick = measure_start_tick.saturating_add(cursor_ticks.max(0) as u32);
+                        let dir_s_num = child_text(&item, "staff")
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, num_staves)
+                            - 1;
                         for dir_type in item.children().filter(|n| n.has_tag_name("direction-type")) {
                             if let Some(dyn_node) = dir_type.children().find(|n| n.has_tag_name("dynamics")) {
                                 if let Some(first_el) = dyn_node.children().find(|n| n.is_element()) {
                                     let sub = first_el.tag_name().name();
                                     let vel = dynamic_to_velocity(sub);
+                                    let (level, is_fp, is_sfz) = dynamic_to_level(sub);
                                     active_velocity = vel;
-                                    let s_num = child_text(&item, "staff")
-                                        .and_then(|s| s.trim().parse::<usize>().ok())
-                                        .unwrap_or(1)
-                                        .clamp(1, num_staves)
-                                        - 1;
-                                    m_dynamics[s_num].push((
-                                        measure_start_tick.saturating_add(cursor_ticks.max(0) as u32),
+                                    m_dynamics[dir_s_num].push((
+                                        dir_tick,
                                         sub.to_string(),
                                         vel,
                                     ));
+                                    dynamic_points.push(DynamicPoint {
+                                        part_index: part_idx,
+                                        staff_index: base_staff_idx + dir_s_num,
+                                        tick: dir_tick,
+                                        level,
+                                        is_fp,
+                                        is_sfz,
+                                    });
+                                }
+                            }
+                            if let Some(wedge) = dir_type.children().find(|n| n.has_tag_name("wedge")) {
+                                match wedge.attribute("type").unwrap_or("") {
+                                    "crescendo" => {
+                                        open_wedge = Some((dir_tick, base_staff_idx + dir_s_num, true));
+                                    }
+                                    "diminuendo" => {
+                                        open_wedge = Some((dir_tick, base_staff_idx + dir_s_num, false));
+                                    }
+                                    "stop" => {
+                                        if let Some((st, s_idx, is_cresc)) = open_wedge.take() {
+                                            if dir_tick > st {
+                                                hairpins.push(Hairpin {
+                                                    part_index: part_idx,
+                                                    staff_index: s_idx,
+                                                    start_tick: st,
+                                                    end_tick: dir_tick,
+                                                    is_crescendo: is_cresc,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(ped) = dir_type.children().find(|n| n.has_tag_name("pedal")) {
+                                match ped.attribute("type").unwrap_or("") {
+                                    "start" => {
+                                        open_pedal = Some(dir_tick);
+                                    }
+                                    "stop" => {
+                                        if let Some(st) = open_pedal.take() {
+                                            if dir_tick > st {
+                                                pedal_spans.push(PedalSpan {
+                                                    part_index: part_idx,
+                                                    start_tick: st,
+                                                    end_tick: dir_tick,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    "change" => {
+                                        if let Some(st) = open_pedal.take() {
+                                            if dir_tick > st {
+                                                pedal_spans.push(PedalSpan {
+                                                    part_index: part_idx,
+                                                    start_tick: st,
+                                                    end_tick: dir_tick,
+                                                });
+                                            }
+                                        }
+                                        open_pedal = Some(dir_tick);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -1417,6 +1674,44 @@ fn parse_musicxml_partwise(doc: &Document) -> Result<Score, String> {
                                 _ => 0,
                             };
 
+                            let mut note_art = NoteArticulation::default();
+                            let mut slur_start_here = false;
+                            let mut slur_end_here = false;
+                            for notations in item.children().filter(|n| n.has_tag_name("notations")) {
+                                for slur in notations.children().filter(|n| n.has_tag_name("slur")) {
+                                    match slur.attribute("type").unwrap_or("") {
+                                        "start" => {
+                                            slur_start_here = true;
+                                            *open_slurs.entry((s_num, voice)).or_insert(0) += 1;
+                                        }
+                                        "stop" => {
+                                            slur_end_here = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if let Some(arts) = notations.children().find(|n| n.has_tag_name("articulations")) {
+                                    for a in arts.children().filter(|n| n.is_element()) {
+                                        match a.tag_name().name() {
+                                            "staccato" => note_art.staccato = true,
+                                            "staccatissimo" => note_art.staccatissimo = true,
+                                            "tenuto" => note_art.tenuto = true,
+                                            "accent" => note_art.accent = true,
+                                            "strong-accent" => note_art.marcato = true,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            let cur_open = open_slurs.get(&(s_num, voice)).copied().unwrap_or(0);
+                            note_art.slur_start = slur_start_here;
+                            note_art.slur_end = slur_end_here;
+                            note_art.slur_in = cur_open > 0 || slur_start_here || slur_end_here;
+                            if slur_end_here {
+                                let cnt = open_slurs.entry((s_num, voice)).or_insert(0);
+                                *cnt = cnt.saturating_sub(1);
+                            }
+
                             let note_ev = NoteEvent {
                                 midi_pitch,
                                 tpc: derive_tpc_from_pitch(midi_pitch, m_key_sig.unwrap_or(0)),
@@ -1427,6 +1722,7 @@ fn parse_musicxml_partwise(doc: &Document) -> Result<Score, String> {
                                 tie_stop,
                                 velocity: active_velocity,
                                 is_percussion_cross: is_perc && matches!(midi_pitch, 42 | 44 | 46 | 49 | 51),
+                                articulation: note_art,
                             };
 
                             if is_chord {
@@ -1500,6 +1796,28 @@ fn parse_musicxml_partwise(doc: &Document) -> Result<Score, String> {
                 }
             }
         }
+        if let Some((st, s_idx, is_cresc)) = open_wedge.take() {
+            let end_tick = measure_start_tick.max(st.saturating_add(TARGET_DIV.saturating_mul(8)));
+            if end_tick > st {
+                hairpins.push(Hairpin {
+                    part_index: part_idx,
+                    staff_index: s_idx,
+                    start_tick: st,
+                    end_tick,
+                    is_crescendo: is_cresc,
+                });
+            }
+        }
+        if let Some(st) = open_pedal.take() {
+            let end_tick = measure_start_tick.max(st.saturating_add(TARGET_DIV.saturating_mul(4)));
+            if end_tick > st {
+                pedal_spans.push(PedalSpan {
+                    part_index: part_idx,
+                    start_tick: st,
+                    end_tick,
+                });
+            }
+        }
         total_ticks = total_ticks.max(measure_start_tick);
     }
 
@@ -1522,6 +1840,10 @@ fn parse_musicxml_partwise(doc: &Document) -> Result<Score, String> {
         dedup_tempos.insert(0, TempoEvent { tick: 0, bpm: 120.0 });
     }
 
+    hairpins.sort_by_key(|h| (h.part_index, h.start_tick));
+    dynamic_points.sort_by_key(|d| (d.part_index, d.tick));
+    pedal_spans.sort_by_key(|p| (p.part_index, p.start_tick));
+
     let (sound_notes, ties) = resolve_sound_notes_and_ties(&staves, &parts, TARGET_DIV, &dedup_tempos);
     let total_seconds = tick_to_sec_raw(total_ticks, TARGET_DIV, &dedup_tempos);
 
@@ -1537,6 +1859,9 @@ fn parse_musicxml_partwise(doc: &Document) -> Result<Score, String> {
         total_seconds,
         sound_notes,
         ties,
+        hairpins,
+        dynamic_points,
+        pedal_spans,
     })
 }
 

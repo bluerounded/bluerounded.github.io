@@ -23,6 +23,8 @@ export interface RenderConfig {
   show_progress_bar: boolean;
   show_dynamics: boolean;
   show_clef_divider: boolean;
+  expressive_audio: boolean;
+  reverb_amount: number;
 }
 
 export interface PartSummary {
@@ -135,4 +137,6 @@ export const DEFAULT_CONFIG: RenderConfig = {
   show_progress_bar: true,
   show_dynamics: true,
   show_clef_divider: false,
+  expressive_audio: true,
+  reverb_amount: 0.35,
 };
