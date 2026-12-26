@@ -1515,4 +1515,59 @@ mod tests {
         assert_eq!(reparsed.title, "Scan Test");
         assert!(!reparsed.sound_notes.is_empty());
     }
+
+    #[test]
+    fn test_omr_ignores_non_score_pages() {
+        let w = 1000usize;
+        let h = 420usize;
+        let opts = OmrOptions {
+            threshold: 0.5,
+            deskew: false,
+            title: "Cover".to_string(),
+            ..Default::default()
+        };
+        let fill_rect = |buf: &mut [u8], x0: usize, y0: usize, x1: usize, y1: usize| {
+            for y in y0..y1.min(h) {
+                for x in x0..x1.min(w) {
+                    let i = (y * w + x) * 4;
+                    buf[i] = 20;
+                    buf[i + 1] = 20;
+                    buf[i + 2] = 20;
+                    buf[i + 3] = 255;
+                }
+            }
+        };
+
+        // 1. Blank white page
+        let blank = vec![255u8; w * h * 4];
+        assert!(recognize_rgba(&blank, w as u32, h as u32, &opts).is_err(), "blank page should be ignored");
+
+        // 2. Simulated cover/TOC text page (5 evenly spaced broken rows resembling lines of text)
+        let mut text_cover = vec![255u8; w * h * 4];
+        for row in 0..5 {
+            let y = 120 + row * 28;
+            let mut x = 100usize;
+            while x + 28 < 900 {
+                fill_rect(&mut text_cover, x, y, x + 22, y + 3);
+                x += 34; // 12px gaps between "words/letters"
+            }
+        }
+        assert!(recognize_rgba(&text_cover, w as u32, h as u32, &opts).is_err(), "text cover page should be ignored");
+
+        // 3. Centered decorative title rules with varying widths (misaligned endpoints)
+        let mut deco_rules = vec![255u8; w * h * 4];
+        for (row, half_w) in [380usize, 260, 400, 240, 360].iter().enumerate() {
+            let y = 120 + row * 22;
+            fill_rect(&mut deco_rules, 500 - half_w, y, 500 + half_w, y + 2);
+        }
+        assert!(recognize_rgba(&deco_rules, w as u32, h as u32, &opts).is_err(), "decorative rule cover should be ignored");
+
+        // 4. Five empty continuous aligned horizontal lines with no notes/rests
+        let mut empty_lines = vec![255u8; w * h * 4];
+        for row in 0..5 {
+            let y = 140 + row * 20;
+            fill_rect(&mut empty_lines, 80, y, 920, y + 2);
+        }
+        assert!(recognize_rgba(&empty_lines, w as u32, h as u32, &opts).is_err(), "empty staff/ruled page should be ignored");
+    }
 }

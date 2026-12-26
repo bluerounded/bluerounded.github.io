@@ -440,6 +440,15 @@ pub fn recognize_rgba(
         }
     }
 
+    // Reject non-score pages (e.g., cover graphics or blank ruled lines with no music)
+    let has_barlines = staves.iter().any(|s| s.barlines.len() >= 2);
+    if total_notes == 0 && total_rests < 2 {
+        return Err("No score detected on page".to_string());
+    }
+    if staves.len() == 1 && !has_barlines && total_notes + total_rests < 2 {
+        return Err("No score detected on page".to_string());
+    }
+
     // Pad staves to equal measure count
     let max_m = staff_measures_out.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
     for m_vec in &mut staff_measures_out {
@@ -694,6 +703,10 @@ fn detect_staves(bin: &[u8], w: usize, h: usize) -> Vec<StaffBand> {
     }
 
     let line_thresh = (w as f32 * 0.24).min(max_row as f32 * 0.55).max(w as f32 * 0.16) as usize;
+    let gap_tol = (w as f32 * 0.003).round().clamp(1.0, 3.0) as usize;
+    let min_long_run = (w as f32 * 0.025).round().clamp(16.0, 36.0) as usize;
+    let min_longest_run = (w as f32 * 0.07).round().clamp(40.0, 120.0) as usize;
+    let max_thick = (h as f32 * 0.015).clamp(4.0, 12.0);
     let mut bands: Vec<(f32, f32, usize, usize)> = Vec::new(); // (cy, thick, left_x, right_x)
     let mut y = 0usize;
     while y < h {
@@ -705,21 +718,87 @@ fn detect_staves(bin: &[u8], w: usize, h: usize) -> Vec<StaffBand> {
             let y1 = y - 1;
             let thick = (y1 - y0 + 1) as f32;
             // Reject very thick solid bars (headers, borders, beamed chords)
-            if thick <= (h as f32 * 0.015).clamp(4.0, 12.0) {
-                let cy = (y0 + y1) as f32 * 0.5;
-                let mut lx = w;
-                let mut rx = 0usize;
-                for yy in y0..=y1 {
-                    let row = &bin[yy * w..(yy + 1) * w];
-                    for (x, &v) in row.iter().enumerate() {
-                        if v != 0 {
-                            lx = lx.min(x);
-                            rx = rx.max(x);
+            if thick <= max_thick {
+                // Real staff lines consist predominantly of long continuous horizontal runs
+                // (even if adaptive thresholding creates small halos next to noteheads).
+                // Text, TOC rows, dotted leaders, and dashed cover rules break into short runs.
+                let mut total_dark = 0usize;
+                let mut long_run_dark = 0usize;
+                let mut longest_run = 0usize;
+                let mut band_lx = w;
+                let mut band_rx = 0usize;
+
+                let mut in_run = false;
+                let mut cur_lx = 0usize;
+                let mut cur_last_dark = 0usize;
+                let mut cur_dark = 0usize;
+                let mut cur_gap = 0usize;
+
+                let flush_run = |cur_lx: usize,
+                                 cur_last_dark: usize,
+                                 cur_dark: usize,
+                                 long_run_dark: &mut usize,
+                                 longest_run: &mut usize| {
+                    let span = cur_last_dark.saturating_sub(cur_lx) + 1;
+                    if span > *longest_run {
+                        *longest_run = span;
+                    }
+                    if span >= min_long_run {
+                        *long_run_dark += cur_dark;
+                    }
+                };
+
+                for x in 0..w {
+                    let mut col_dark = false;
+                    for yy in y0..=y1 {
+                        if bin[yy * w + x] != 0 {
+                            col_dark = true;
+                            break;
+                        }
+                    }
+                    if col_dark {
+                        total_dark += 1;
+                        band_lx = band_lx.min(x);
+                        band_rx = band_rx.max(x);
+                        if !in_run {
+                            in_run = true;
+                            cur_lx = x;
+                            cur_dark = 1;
+                        } else {
+                            cur_dark += 1;
+                        }
+                        cur_last_dark = x;
+                        cur_gap = 0;
+                    } else if in_run {
+                        cur_gap += 1;
+                        if cur_gap > gap_tol {
+                            flush_run(cur_lx, cur_last_dark, cur_dark, &mut long_run_dark, &mut longest_run);
+                            in_run = false;
                         }
                     }
                 }
-                if rx > lx + w / 5 {
-                    bands.push((cy, thick, lx, rx));
+                if in_run {
+                    flush_run(cur_lx, cur_last_dark, cur_dark, &mut long_run_dark, &mut longest_run);
+                }
+
+                let span_w = band_rx.saturating_sub(band_lx) + 1;
+                let long_ratio = if total_dark > 0 {
+                    long_run_dark as f32 / total_dark as f32
+                } else {
+                    0.0
+                };
+                let coverage = if span_w > 0 {
+                    total_dark as f32 / span_w as f32
+                } else {
+                    0.0
+                };
+                if span_w > w / 5
+                    && longest_run >= min_longest_run
+                    && long_ratio >= 0.55
+                    && coverage >= 0.65
+                {
+                    let cy = (y0 + y1) as f32 * 0.5;
+                    bands.push((cy, thick, band_lx, band_rx));
                 }
             }
         } else {
@@ -727,7 +806,8 @@ fn detect_staves(bin: &[u8], w: usize, h: usize) -> Vec<StaffBand> {
         }
     }
 
-    // Group consecutive 5 evenly-spaced bands into staves
+    // Group consecutive 5 evenly-spaced, aligned, thin bands into staves
+    let max_edge_drift = (w as f32 * 0.08).max(16.0) as usize;
     let mut staves: Vec<StaffBand> = Vec::new();
     let mut i = 0usize;
     while i + 4 < bands.len() {
@@ -741,22 +821,28 @@ fn detect_staves(bin: &[u8], w: usize, h: usize) -> Vec<StaffBand> {
         let mut sorted_gaps = gaps;
         sorted_gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let median_sp = (sorted_gaps[1] + sorted_gaps[2]) * 0.5;
+        let line_thick = g.iter().map(|b| b.1).sum::<f32>() / 5.0;
+
+        let min_lx = g.iter().map(|b| b.2).min().unwrap_or(0);
+        let max_lx = g.iter().map(|b| b.2).max().unwrap_or(0);
+        let min_rx = g.iter().map(|b| b.3).min().unwrap_or(0);
+        let max_rx = g.iter().map(|b| b.3).max().unwrap_or(0);
+        let aligned = max_lx.saturating_sub(min_lx) <= max_edge_drift
+            && max_rx.saturating_sub(min_rx) <= max_edge_drift;
 
         let valid_sp = median_sp >= 4.0 && median_sp <= h as f32 * 0.12;
+        let thin_enough = line_thick <= median_sp * 0.45;
         let regular = gaps
             .iter()
-            .all(|&d| d >= median_sp * 0.72 && d <= median_sp * 1.32);
+            .all(|&d| d >= median_sp * 0.76 && d <= median_sp * 1.26);
 
-        if valid_sp && regular {
-            let line_thick = g.iter().map(|b| b.1).sum::<f32>() / 5.0;
-            let left_x = g.iter().map(|b| b.2).min().unwrap_or(0);
-            let right_x = g.iter().map(|b| b.3).max().unwrap_or(w - 1);
+        if valid_sp && thin_enough && regular && aligned {
             staves.push(StaffBand {
                 lines: [g[0].0, g[1].0, g[2].0, g[3].0, g[4].0],
                 space: median_sp,
                 line_thick,
-                left_x,
-                right_x,
+                left_x: min_lx,
+                right_x: max_rx,
                 barlines: Vec::new(),
             });
             i += 5;

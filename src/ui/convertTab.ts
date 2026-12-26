@@ -155,6 +155,7 @@ export function createConvertTab(opts: {
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
   let pdfPageNum = 1;
   let pdfPageCount = 0;
+  const skippedPdfPages = new Set<number>();
   let sourceImageCanvas: HTMLCanvasElement | null = null;
   let sourceFilename = 'converted-score';
   let overlays: OmrOverlayBox[] = [];
@@ -465,8 +466,29 @@ export function createConvertTab(opts: {
     }
   }
 
-  async function scanCurrentSourceCanvas(): Promise<void> {
-    if (!sourceImageCanvas) return;
+  async function renderPdfCanvasForPage(pageNum: number, targetW: number): Promise<HTMLCanvasElement> {
+    const page = await pdfDoc!.getPage(pageNum);
+    const baseVp = page.getViewport({ scale: 1 });
+    const scale = Math.max(1.2, Math.min(2.6, targetW / baseVp.width));
+    const vp = page.getViewport({ scale });
+    const c = document.createElement('canvas');
+    c.width = Math.round(vp.width);
+    c.height = Math.round(vp.height);
+    const cctx = c.getContext('2d')!;
+    cctx.fillStyle = '#ffffff';
+    cctx.fillRect(0, 0, c.width, c.height);
+    await page.render({ canvas: c, canvasContext: cctx, viewport: vp }).promise;
+    return c;
+  }
+
+  function updatePdfNavControls(): void {
+    pdfPageLabel.textContent = `${pdfPageNum} / ${pdfPageCount}`;
+    pdfPrevBtn.disabled = pdfPageNum <= 1;
+    pdfNextBtn.disabled = pdfPageNum >= pdfPageCount;
+  }
+
+  async function scanCurrentSourceCanvas(silentIfNoScore = false): Promise<boolean> {
+    if (!sourceImageCanvas) return false;
     await ensureBridge();
     scanningOverlay.hidden = false;
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -491,12 +513,18 @@ export function createConvertTab(opts: {
       statsEl.textContent = `${res.stats.staves_detected}st · ${res.stats.measures_detected}m · ${res.stats.notes_detected}n${res.stats.deskew_deg ? ` · ${res.stats.deskew_deg.toFixed(1)}°` : ''}`;
       renderSourcePreview();
       applyScoreToEngine(false);
+      return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      opts.showToast(msg, 3600);
-      statsEl.textContent = '0 notes';
       overlays = [];
       renderSourcePreview();
+      if (silentIfNoScore) {
+        statsEl.textContent = 'Skipped';
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        opts.showToast(msg, 3600);
+        statsEl.textContent = 'No score';
+      }
+      return false;
     } finally {
       scanningOverlay.hidden = true;
     }
@@ -505,26 +533,16 @@ export function createConvertTab(opts: {
   async function renderPdfPage(num: number): Promise<void> {
     if (!pdfDoc) return;
     pdfPageNum = Math.max(1, Math.min(pdfPageCount, num));
-    pdfPageLabel.textContent = `${pdfPageNum} / ${pdfPageCount}`;
-    pdfPrevBtn.disabled = pdfPageNum <= 1;
-    pdfNextBtn.disabled = pdfPageNum >= pdfPageCount;
+    updatePdfNavControls();
 
-    const page = await pdfDoc.getPage(pdfPageNum);
-    const baseVp = page.getViewport({ scale: 1 });
-    const targetW = 1600;
-    const scale = Math.max(1.2, Math.min(2.6, targetW / baseVp.width));
-    const vp = page.getViewport({ scale });
-
-    const c = document.createElement('canvas');
-    c.width = Math.round(vp.width);
-    c.height = Math.round(vp.height);
-    const cctx = c.getContext('2d')!;
-    cctx.fillStyle = '#ffffff';
-    cctx.fillRect(0, 0, c.width, c.height);
-    await page.render({ canvas: c, canvasContext: cctx, viewport: vp }).promise;
-    sourceImageCanvas = c;
+    sourceImageCanvas = await renderPdfCanvasForPage(pdfPageNum, 1600);
     renderSourcePreview();
-    await scanCurrentSourceCanvas();
+    const ok = await scanCurrentSourceCanvas(true);
+    if (ok) {
+      skippedPdfPages.delete(pdfPageNum);
+    } else {
+      skippedPdfPages.add(pdfPageNum);
+    }
   }
 
   async function scanAllPdfPages(): Promise<void> {
@@ -536,46 +554,61 @@ export function createConvertTab(opts: {
       let merged: EditableScore | null = null;
       let totalNotes = 0;
       let totalMeasures = 0;
+      let scorePages = 0;
+      let firstScorePage = 0;
+      let firstScoreCanvas: HTMLCanvasElement | null = null;
+      let firstScoreOverlays: OmrOverlayBox[] = [];
+      skippedPdfPages.clear();
+
       for (let p = 1; p <= pdfPageCount; p++) {
-        const page = await pdfDoc.getPage(p);
-        const baseVp = page.getViewport({ scale: 1 });
-        const scale = Math.max(1.2, Math.min(2.4, 1500 / baseVp.width));
-        const vp = page.getViewport({ scale });
-        const c = document.createElement('canvas');
-        c.width = Math.round(vp.width);
-        c.height = Math.round(vp.height);
+        const c = await renderPdfCanvasForPage(p, 1500);
         const cctx = c.getContext('2d')!;
-        cctx.fillStyle = '#ffffff';
-        cctx.fillRect(0, 0, c.width, c.height);
-        await page.render({ canvas: c, canvasContext: cctx, viewport: vp }).promise;
         const imgData = cctx.getImageData(0, 0, c.width, c.height);
         try {
           const res = bridge.recognizeImageRgba(new Uint8Array(imgData.data.buffer), c.width, c.height, {
             threshold: scanThreshold,
             deskew: scanDeskew,
             title: sourceFilename,
+            bpm: editableScore?.bpm ?? 100,
           });
+          scorePages += 1;
           totalNotes += res.stats.notes_detected;
           totalMeasures += res.stats.measures_detected;
           if (!merged) {
             merged = res.score;
+            firstScorePage = p;
+            firstScoreCanvas = c;
+            firstScoreOverlays = res.overlays;
           } else {
             for (let si = 0; si < Math.min(merged.staves.length, res.score.staves.length); si++) {
               merged.staves[si].measures.push(...res.score.staves[si].measures);
             }
           }
         } catch {
-          // Skip blank/cover pages cleanly
+          skippedPdfPages.add(p);
         }
       }
       if (!merged) {
-        throw new Error('No staff lines detected across PDF pages');
+        statsEl.textContent = 'No score';
+        overlays = [];
+        renderSourcePreview();
+        throw new Error('No score detected across PDF pages');
       }
       pushUndo();
       editableScore = merged;
       currentPage = 0;
       selection = null;
-      statsEl.textContent = `${pdfPageCount}p · ${totalMeasures}m · ${totalNotes}n`;
+      if (skippedPdfPages.has(pdfPageNum) && firstScoreCanvas) {
+        pdfPageNum = firstScorePage;
+        sourceImageCanvas = firstScoreCanvas;
+        overlays = firstScoreOverlays;
+        updatePdfNavControls();
+        renderSourcePreview();
+      }
+      const skipCount = skippedPdfPages.size;
+      statsEl.textContent = skipCount > 0
+        ? `${scorePages}/${pdfPageCount}p · ${skipCount} skip · ${totalMeasures}m · ${totalNotes}n`
+        : `${pdfPageCount}p · ${totalMeasures}m · ${totalNotes}n`;
       applyScoreToEngine(false);
     } catch (err) {
       opts.showToast(err instanceof Error ? err.message : String(err), 3800);
@@ -595,8 +628,40 @@ export function createConvertTab(opts: {
         pdfDoc = await pdfjsLib.getDocument({ data }).promise;
         pdfPageCount = pdfDoc.numPages;
         pdfPageNum = 1;
+        skippedPdfPages.clear();
         syncActionButtons();
-        await renderPdfPage(1);
+        await ensureBridge();
+        scanningOverlay.hidden = true;
+
+        // Automatically skip leading cover/TOC/non-score pages until the first score page
+        let found = false;
+        let firstCanvas: HTMLCanvasElement | null = null;
+        for (let p = 1; p <= pdfPageCount; p++) {
+          const c = await renderPdfCanvasForPage(p, 1600);
+          if (!firstCanvas) firstCanvas = c;
+          pdfPageNum = p;
+          sourceImageCanvas = c;
+          updatePdfNavControls();
+          renderSourcePreview();
+          const ok = await scanCurrentSourceCanvas(true);
+          if (ok) {
+            found = true;
+            if (skippedPdfPages.size > 0) {
+              statsEl.textContent = `${statsEl.textContent} · ${skippedPdfPages.size} skip`;
+            }
+            break;
+          }
+          skippedPdfPages.add(p);
+        }
+        if (!found) {
+          pdfPageNum = 1;
+          sourceImageCanvas = firstCanvas;
+          overlays = [];
+          updatePdfNavControls();
+          renderSourcePreview();
+          statsEl.textContent = 'No score';
+          opts.showToast('No score detected in PDF', 3600);
+        }
       } catch (err) {
         opts.showToast(`PDF error: ${err instanceof Error ? err.message : String(err)}`, 4000);
       }
@@ -606,6 +671,7 @@ export function createConvertTab(opts: {
     // Image file
     pdfDoc = null;
     pdfPageCount = 0;
+    skippedPdfPages.clear();
     try {
       const bitmap = await createImageBitmap(file);
       const maxDim = 2200;
@@ -621,7 +687,7 @@ export function createConvertTab(opts: {
       sourceImageCanvas = c;
       syncActionButtons();
       renderSourcePreview();
-      await scanCurrentSourceCanvas();
+      await scanCurrentSourceCanvas(false);
     } catch (err) {
       opts.showToast(`Image error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
