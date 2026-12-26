@@ -661,8 +661,9 @@ export function createConvertTab(opts: {
           selection = null;
           const sec = (mlRes.durationMs / 1000).toFixed(1);
           const threads = mlRecognizer?.numThreads ?? 1;
-          const backendTag = mlRes.backend === 'webgpu' ? 'webgpu' : `${mlRes.backend} ${threads}t`;
+          const backendTag = mlRes.backend === 'webgpu' ? `webgpu+${threads}t` : `${mlRes.backend} ${threads}t`;
           statsEl.textContent = `ML (${backendTag}) · ${counts.staves}st · ${counts.measures}m · ${counts.notes}n · ${sec}s`;
+          statsEl.title = mlRecognizer?.backendReason ?? '';
           renderSourcePreview();
           applyLoadedBridgeScore();
           return true;
@@ -846,10 +847,14 @@ export function createConvertTab(opts: {
         renderSourcePreview();
       }
       const skipCount = skippedPdfPages.size;
-      const prefix = scanEngine === 'ml' ? 'ML · ' : '';
+      const mlThreads = mlRecognizer?.numThreads ?? 1;
+      const mlBackend = mlRecognizer?.backend ?? 'wasm';
+      const mlTag = mlBackend === 'webgpu' ? `webgpu+${mlThreads}t` : `${mlBackend} ${mlThreads}t`;
+      const prefix = scanEngine === 'ml' ? `ML (${mlTag}) · ` : '';
       statsEl.textContent = skipCount > 0
         ? `${prefix}${scorePages}/${pdfPageCount}p · ${skipCount} skip · ${totalMeasures}m · ${totalNotes}n`
         : `${prefix}${pdfPageCount}p · ${totalMeasures}m · ${totalNotes}n`;
+      statsEl.title = scanEngine === 'ml' ? (mlRecognizer?.backendReason ?? '') : '';
 
       if (scorePages === 1 && firstLosslessXml) {
         loadLosslessMusicXmlIntoBridge(firstLosslessXml, sourceFilename);
