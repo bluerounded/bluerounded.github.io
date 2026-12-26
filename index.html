@@ -32,10 +32,15 @@
             </svg>
           </div>
 
+          <div class="mode-tabs" role="tablist" aria-label="Mode">
+            <button id="mode-tab-video" class="mode-tab active" type="button" role="tab" aria-selected="true" data-mode="video">Video</button>
+            <button id="mode-tab-convert" class="mode-tab" type="button" role="tab" aria-selected="false" data-mode="convert">Convert</button>
+          </div>
+
           <input id="score-file-input" type="file" hidden />
           <input id="sf2-file-input" type="file" hidden />
 
-          <button id="open-score-btn" class="btn btn-secondary" type="button">
+          <button id="open-score-btn" class="btn btn-secondary" type="button" data-video-only>
             <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75">
               <path d="M10 13V4M10 4L6.5 7.5M10 4l3.5 3.5" stroke-linecap="round" stroke-linejoin="round" />
               <path d="M3.5 13v2a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5v-2" stroke-linecap="round" />
@@ -43,7 +48,7 @@
             Open
           </button>
 
-          <div class="dropdown-wrap">
+          <div class="dropdown-wrap" data-video-only>
             <button id="samples-btn" class="btn btn-ghost" type="button" aria-haspopup="menu" aria-expanded="false">
               Samples
               <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75">
@@ -68,12 +73,12 @@
         </div>
 
         <nav class="topbar-actions" aria-label="Actions">
-          <button id="sf-status-btn" class="sf-pill" type="button" title="SoundFont">
+          <button id="sf-status-btn" class="sf-pill" type="button" title="SoundFont" data-video-only>
             <span id="sf-dot" class="sf-dot loading"></span>
             <span id="sf-label">.sf2</span>
           </button>
 
-          <button id="export-open-btn" class="btn btn-primary" type="button" disabled>
+          <button id="export-open-btn" class="btn btn-primary" type="button" disabled data-video-only>
             <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
               <path d="M10 3v9m0 0l-3.2-3.2M10 12l3.2-3.2" stroke-linecap="round" stroke-linejoin="round" />
               <path d="M4 13.5V15a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 16 15v-1.5" stroke-linecap="round" />
@@ -83,7 +88,7 @@
         </nav>
       </header>
 
-      <main class="workspace">
+      <main id="workspace-video" class="workspace">
         <section class="stage-column" aria-label="Preview">
           <div id="viewport-frame" class="viewport-frame">
             <div id="drop-overlay" class="drop-overlay" hidden>
@@ -416,6 +421,164 @@
             </div>
           </div>
         </aside>
+      </main>
+
+      <!-- CONVERT TAB WORKSPACE (isolated from Video tab) -->
+      <main id="workspace-convert" class="convert-workspace" hidden>
+        <input id="conv-file-input" type="file" hidden />
+
+        <div class="conv-toolbar">
+          <div class="conv-toolbar-group">
+            <button id="conv-open-btn" class="btn btn-secondary btn-sm" type="button">Open</button>
+            <button id="conv-blank-btn" class="btn btn-ghost btn-sm" type="button">Blank</button>
+
+            <div id="conv-pdf-nav" class="conv-pdf-nav" hidden>
+              <button id="conv-pdf-prev" class="icon-btn icon-btn-sm" type="button" aria-label="Prev page">&lsaquo;</button>
+              <span id="conv-pdf-page" class="mono">1 / 1</span>
+              <button id="conv-pdf-next" class="icon-btn icon-btn-sm" type="button" aria-label="Next page">&rsaquo;</button>
+              <button id="conv-scan-all-btn" class="btn btn-ghost btn-sm" type="button" hidden>All</button>
+            </div>
+          </div>
+
+          <div class="conv-toolbar-group">
+            <label class="conv-inline-slider" for="conv-threshold">
+              <span>Threshold</span>
+              <input id="conv-threshold" type="range" min="0" max="1" step="0.05" value="0.5" />
+              <span id="conv-threshold-val" class="mono">50%</span>
+            </label>
+            <label class="conv-inline-toggle" for="conv-deskew">
+              <input id="conv-deskew" type="checkbox" checked />
+              <span>Deskew</span>
+            </label>
+            <label class="conv-inline-toggle" for="conv-overlay">
+              <input id="conv-overlay" type="checkbox" checked />
+              <span>Overlay</span>
+            </label>
+            <button id="conv-rescan-btn" class="btn btn-secondary btn-sm" type="button" disabled>Rescan</button>
+            <span id="conv-stats" class="conv-stats mono">—</span>
+          </div>
+
+          <div class="conv-toolbar-group">
+            <button id="conv-xml-btn" class="btn btn-ghost btn-sm" type="button" disabled>XML</button>
+            <button id="conv-dl-mscx" class="btn btn-secondary btn-sm" type="button" disabled>.mscx</button>
+            <button id="conv-dl-mscz" class="btn btn-primary btn-sm" type="button" disabled>.mscz</button>
+            <button id="conv-send-video" class="btn btn-ghost btn-sm" type="button" disabled>→ Video</button>
+          </div>
+        </div>
+
+        <div class="conv-split">
+          <!-- SOURCE IMAGE / PDF PANE -->
+          <section id="conv-source-pane" class="conv-pane conv-source-pane" aria-label="Source">
+            <div id="conv-source-empty" class="conv-empty">
+              <button id="conv-source-open-btn" class="drop-trigger conv-drop-trigger" type="button">
+                <span class="drop-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.65">
+                    <path d="M12 16V5m0 0L8 9m4-4l4 4" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M4.5 16v2A1.5 1.5 0 0 0 6 19.5h12a1.5 1.5 0 0 0 1.5-1.5v-2" stroke-linecap="round" />
+                  </svg>
+                </span>
+                <span class="drop-title">Open Scan</span>
+                <span class="drop-ext mono">PNG / JPG / PDF</span>
+              </button>
+            </div>
+
+            <div id="conv-source-wrap" class="conv-source-wrap" hidden>
+              <canvas id="conv-source-canvas" aria-label="Source sheet music"></canvas>
+            </div>
+
+            <div id="conv-scanning" class="conv-scanning" hidden>
+              <span class="mono">Scanning…</span>
+            </div>
+          </section>
+
+          <!-- INTERACTIVE SCORE VIEWER & EDITOR PANE -->
+          <section class="conv-pane conv-editor-pane" aria-label="Editor">
+            <div class="conv-meta-bar">
+              <input id="conv-title" class="conv-input" type="text" placeholder="Title" aria-label="Title" />
+              <input id="conv-composer" class="conv-input" type="text" placeholder="Composer" aria-label="Composer" />
+              <label class="conv-field">
+                <span>BPM</span>
+                <input id="conv-bpm" class="conv-input conv-num mono" type="number" min="20" max="320" value="100" />
+              </label>
+              <select id="conv-key" class="conv-select" aria-label="Key"></select>
+              <select id="conv-time" class="conv-select" aria-label="Time">
+                <option value="4/4">4/4</option>
+                <option value="3/4">3/4</option>
+                <option value="2/4">2/4</option>
+                <option value="6/8">6/8</option>
+                <option value="12/8">12/8</option>
+              </select>
+              <select id="conv-clef" class="conv-select" aria-label="Clef">
+                <option value="Treble">G Clef</option>
+                <option value="Bass">F Clef</option>
+                <option value="Alto">C Clef</option>
+              </select>
+              <select id="conv-inst" class="conv-select conv-inst" aria-label="Instrument"></select>
+            </div>
+
+            <div class="conv-score-stage">
+              <div id="conv-editor-empty" class="conv-empty">
+                <span class="conv-empty-hint mono">—</span>
+              </div>
+
+              <div id="conv-editor-wrap" class="conv-editor-wrap" hidden>
+                <div class="conv-canvas-box">
+                  <canvas id="conv-score-canvas" width="1280" height="380" aria-label="Editable score"></canvas>
+                  <svg id="conv-score-overlay" class="conv-score-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+                </div>
+              </div>
+            </div>
+
+            <div class="conv-edit-bar">
+              <div class="conv-edit-group">
+                <button id="conv-play-btn" class="btn btn-secondary btn-sm" type="button" disabled>Play</button>
+                <button id="conv-undo-btn" class="btn btn-ghost btn-sm" type="button" disabled>Undo</button>
+                <button id="conv-redo-btn" class="btn btn-ghost btn-sm" type="button" disabled>Redo</button>
+              </div>
+
+              <div class="conv-edit-group">
+                <button id="conv-pitch-down" class="chip-btn" type="button" title="Pitch down" disabled>↓</button>
+                <button id="conv-pitch-up" class="chip-btn" type="button" title="Pitch up" disabled>↑</button>
+                <button class="chip-btn" type="button" data-conv-acc="-1" title="Flat">♭</button>
+                <button class="chip-btn" type="button" data-conv-acc="0" title="Natural">♮</button>
+                <button class="chip-btn" type="button" data-conv-acc="1" title="Sharp">♯</button>
+                <button class="chip-btn" type="button" data-conv-acc="none" title="Clear accidental">×</button>
+              </div>
+
+              <div class="conv-edit-group">
+                <button class="chip-btn" type="button" data-conv-dur="Whole" title="Whole">1</button>
+                <button class="chip-btn" type="button" data-conv-dur="Half" title="Half">1/2</button>
+                <button class="chip-btn active" type="button" data-conv-dur="Quarter" title="Quarter">1/4</button>
+                <button class="chip-btn" type="button" data-conv-dur="Eighth" title="Eighth">1/8</button>
+                <button class="chip-btn" type="button" data-conv-dur="Sixteenth" title="Sixteenth">1/16</button>
+                <button id="conv-dot-btn" class="chip-btn" type="button" title="Dot" disabled>.</button>
+                <button id="conv-rest-toggle" class="chip-btn" type="button" title="Rest" disabled>Rest</button>
+              </div>
+
+              <div class="conv-edit-group">
+                <button id="conv-add-note" class="chip-btn" type="button" disabled>+ Note</button>
+                <button id="conv-add-rest" class="chip-btn" type="button" disabled>+ Rest</button>
+                <button id="conv-del-btn" class="chip-btn" type="button" disabled>Del</button>
+                <button id="conv-add-measure" class="chip-btn" type="button" disabled>+ Bar</button>
+                <button id="conv-del-measure" class="chip-btn" type="button" disabled>− Bar</button>
+              </div>
+
+              <div class="conv-edit-group conv-page-nav">
+                <button id="conv-page-prev" class="icon-btn icon-btn-sm" type="button" disabled aria-label="Previous page">&lsaquo;</button>
+                <span id="conv-page-label" class="mono">1 / 1</span>
+                <button id="conv-page-next" class="icon-btn icon-btn-sm" type="button" disabled aria-label="Next page">&rsaquo;</button>
+              </div>
+            </div>
+
+            <div id="conv-xml-drawer" class="conv-xml-drawer" hidden>
+              <div class="conv-xml-head">
+                <span class="mono">.mscx</span>
+                <button id="conv-xml-apply" class="btn btn-primary btn-sm" type="button">Apply</button>
+              </div>
+              <textarea id="conv-xml-area" class="conv-xml-area mono" spellcheck="false" aria-label="MuseScore XML"></textarea>
+            </div>
+          </section>
+        </div>
       </main>
 
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

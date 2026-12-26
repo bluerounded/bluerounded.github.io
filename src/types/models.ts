@@ -140,3 +140,120 @@ export const DEFAULT_CONFIG: RenderConfig = {
   expressive_audio: true,
   reverb_amount: 0.35,
 };
+
+export type DurationType =
+  | 'Long'
+  | 'Breve'
+  | 'Whole'
+  | 'Half'
+  | 'Quarter'
+  | 'Eighth'
+  | 'Sixteenth'
+  | 'ThirtySecond'
+  | 'SixtyFourth'
+  | 'OneTwentyEighth';
+
+export type ClefType = 'Treble' | 'Bass' | 'Alto' | 'Tenor' | 'Percussion';
+
+export interface EditableNote {
+  midi_pitch: number;
+  explicit_accidental?: number | null;
+  tie_start?: boolean;
+  tie_stop?: boolean;
+}
+
+export interface EditableEvent {
+  is_rest: boolean;
+  duration_type: DurationType;
+  dots: number;
+  is_measure_rest?: boolean;
+  notes: EditableNote[];
+}
+
+export interface EditableMeasure {
+  events: EditableEvent[];
+}
+
+export interface EditableStaff {
+  part_index: number;
+  clef: ClefType;
+  measures: EditableMeasure[];
+}
+
+export interface EditablePart {
+  name: string;
+  short_name: string;
+  gm_program: number;
+  is_percussion?: boolean;
+}
+
+export interface EditableScore {
+  title: string;
+  subtitle: string;
+  composer: string;
+  bpm: number;
+  key_sig: number;
+  time_sig_num: number;
+  time_sig_den: number;
+  parts: EditablePart[];
+  staves: EditableStaff[];
+}
+
+export interface OmrOverlayBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  kind: 'staff' | 'barline' | 'note' | 'rest' | 'accidental';
+  label?: string;
+}
+
+export interface OmrStats {
+  staves_detected: number;
+  systems_detected: number;
+  measures_detected: number;
+  notes_detected: number;
+  rests_detected: number;
+  deskew_deg: number;
+}
+
+export interface OmrResult {
+  score: EditableScore;
+  overlays: OmrOverlayBox[];
+  stats: OmrStats;
+}
+
+export interface EditorLayoutEvent {
+  staff_index: number;
+  measure_index: number;
+  event_index: number;
+  note_index: number;
+  x: number;
+  y: number;
+  is_rest: boolean;
+  midi_pitch: number;
+}
+
+export interface EditorLayoutMap {
+  width: number;
+  height: number;
+  staff_space: number;
+  page_index: number;
+  page_count: number;
+  start_measure: number;
+  end_measure: number;
+  staves: Array<{
+    staff_index: number;
+    part_index: number;
+    top_y: number;
+    bottom_y: number;
+    mid_diatonic: number;
+    clef: ClefType;
+  }>;
+  measures: Array<{
+    measure_index: number;
+    x: number;
+    w: number;
+  }>;
+  events: EditorLayoutEvent[];
+}

@@ -3,6 +3,8 @@ pub mod dsp;
 pub mod glyphs;
 pub mod layout;
 pub mod model;
+pub mod mscz_export;
+pub mod omr;
 pub mod parser;
 pub mod renderer;
 
@@ -10,7 +12,9 @@ use wasm_bindgen::prelude::*;
 
 use crate::audio::AudioEngine;
 use crate::layout::ScoreLayout;
-use crate::model::{PartSummary, RenderConfig, Score, ScoreMetadata};
+use crate::model::{PartSummary, RenderConfig, Score, ScoreMetadata, StaffEvent};
+use crate::mscz_export::{editable_to_score, score_to_editable, score_to_mscx, score_to_mscz, EditableScore};
+use crate::omr::{recognize_rgba, OmrOptions};
 use crate::renderer::ScoreRenderer;
 
 #[wasm_bindgen]
@@ -251,6 +255,174 @@ impl ScoreEngine {
             return vec![0.0; num_frames * 2];
         }
         self.audio.render_chunk(num_frames)
+    }
+
+    pub fn recognize_image_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        options_json: &str,
+    ) -> Result<String, JsValue> {
+        let opts: OmrOptions = if options_json.trim().is_empty() {
+            OmrOptions::default()
+        } else {
+            serde_json::from_str(options_json)
+                .map_err(|e| JsValue::from_str(&format!("Invalid OMR options: {e}")))?
+        };
+        let res = recognize_rgba(rgba, width, height, &opts).map_err(|e| JsValue::from_str(&e))?;
+        let score = editable_to_score(&res.score);
+        let layout = ScoreLayout::build(&score, &self.config);
+        self.score = Some(score);
+        self.layout = Some(layout);
+        self.scene_version = self.scene_version.wrapping_add(1);
+        serde_json::to_string(&res).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn get_editable_score_json(&self) -> Result<String, JsValue> {
+        let Some(score) = &self.score else {
+            return Err(JsValue::from_str("No score loaded"));
+        };
+        let ed = score_to_editable(score);
+        serde_json::to_string(&ed).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn load_editable_score_json(&mut self, json: &str) -> Result<String, JsValue> {
+        let ed: EditableScore =
+            serde_json::from_str(json).map_err(|e| JsValue::from_str(&format!("Invalid score JSON: {e}")))?;
+        let score = editable_to_score(&ed);
+        let layout = ScoreLayout::build(&score, &self.config);
+        self.score = Some(score);
+        self.layout = Some(layout);
+        self.scene_version = self.scene_version.wrapping_add(1);
+        Ok(self.get_metadata())
+    }
+
+    pub fn export_mscx(&self) -> Result<String, JsValue> {
+        let Some(score) = &self.score else {
+            return Err(JsValue::from_str("No score loaded"));
+        };
+        Ok(score_to_mscx(score))
+    }
+
+    pub fn export_mscz(&self) -> Result<Vec<u8>, JsValue> {
+        let Some(score) = &self.score else {
+            return Err(JsValue::from_str("No score loaded"));
+        };
+        score_to_mscz(score).map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn get_page_count(&self) -> u32 {
+        self.layout.as_ref().map(|l| l.page_count as u32).unwrap_or(1)
+    }
+
+    pub fn get_editor_layout_map(&self, time_sec: f64) -> String {
+        let (Some(score), Some(layout)) = (&self.score, &self.layout) else {
+            return "{}".to_string();
+        };
+        let sp = layout.staff_space;
+        let tick = layout.sec_to_tick(time_sec, self.config.tempo_multiplier);
+        let cur_m = layout.measure_at_tick(tick);
+        let page_idx = layout.measure_page.get(cur_m).copied().unwrap_or(0);
+        let (start_m, end_m) = layout.page_measure_range(page_idx);
+
+        let staves_json: Vec<_> = layout
+            .staff_layouts
+            .iter()
+            .map(|sl| {
+                let st = &score.staves[sl.staff_index];
+                serde_json::json!({
+                    "staff_index": sl.staff_index,
+                    "part_index": sl.part_index,
+                    "top_y": sl.top_y,
+                    "bottom_y": sl.top_y + sp * 4.0,
+                    "mid_diatonic": st.initial_clef.middle_line_diatonic(),
+                    "clef": format!("{:?}", st.initial_clef),
+                })
+            })
+            .collect();
+
+        let measures_json: Vec<_> = (start_m..end_m)
+            .map(|m_idx| {
+                serde_json::json!({
+                    "measure_index": m_idx,
+                    "x": layout.measure_x[m_idx],
+                    "w": layout.measure_w[m_idx],
+                })
+            })
+            .collect();
+
+        let mut events_json = Vec::new();
+        for sl in &layout.staff_layouts {
+            let staff = &score.staves[sl.staff_index];
+            for m_idx in start_m..end_m {
+                let Some(measure) = staff.measures.get(m_idx) else {
+                    continue;
+                };
+                let active_clef = layout.active_clef_at_measure(staff, m_idx);
+                let mid_d = active_clef.middle_line_diatonic();
+                let mut voice0_idx = 0usize;
+                for ev in &measure.events {
+                    let is_v0 = match ev {
+                        StaffEvent::Chord { voice, is_grace, .. } => *voice == 0 && !*is_grace,
+                        StaffEvent::Rest { voice, .. } => *voice == 0,
+                    };
+                    if !is_v0 {
+                        continue;
+                    }
+                    match ev {
+                        StaffEvent::Rest { tick, is_measure_rest, .. } => {
+                            let x = if *is_measure_rest {
+                                layout.measure_x[m_idx] + layout.measure_w[m_idx] * 0.5
+                            } else {
+                                layout.note_x_clamped(m_idx, *tick)
+                            };
+                            events_json.push(serde_json::json!({
+                                "staff_index": sl.staff_index,
+                                "measure_index": m_idx,
+                                "event_index": voice0_idx,
+                                "note_index": 0,
+                                "x": x,
+                                "y": sl.top_y + sp * 2.0,
+                                "is_rest": true,
+                                "midi_pitch": 0,
+                            }));
+                        }
+                        StaffEvent::Chord { tick, notes, .. } => {
+                            let x = layout.note_x_clamped(m_idx, *tick);
+                            for (n_i, n) in notes.iter().enumerate() {
+                                let y = sl.top_y + sp * 2.0 - (n.diatonic_pos - mid_d) as f32 * (sp * 0.5);
+                                events_json.push(serde_json::json!({
+                                    "staff_index": sl.staff_index,
+                                    "measure_index": m_idx,
+                                    "event_index": voice0_idx,
+                                    "note_index": n_i,
+                                    "x": x,
+                                    "y": y,
+                                    "is_rest": false,
+                                    "midi_pitch": n.midi_pitch,
+                                }));
+                            }
+                        }
+                    }
+                    voice0_idx += 1;
+                }
+            }
+        }
+
+        serde_json::json!({
+            "width": self.config.width,
+            "height": self.config.height,
+            "staff_space": sp,
+            "page_index": page_idx,
+            "page_count": layout.page_count,
+            "start_measure": start_m,
+            "end_measure": end_m,
+            "staves": staves_json,
+            "measures": measures_json,
+            "events": events_json,
+        })
+        .to_string()
     }
 }
 
@@ -1208,5 +1380,139 @@ mod tests {
         // Genuine stereo separation (Violin left, Cello right)
         let stereo_diff: f64 = l.iter().zip(r.iter()).map(|(a, b)| (*a - *b).abs() as f64).sum::<f64>() / n as f64;
         assert!(stereo_diff > 1e-3, "expected stereo separation, got {stereo_diff}");
+    }
+
+    #[test]
+    fn test_mscz_export_and_editable_roundtrip() {
+        let mut engine = ScoreEngine::new();
+        let ed = serde_json::json!({
+            "title": "OMR Test & Study",
+            "subtitle": "",
+            "composer": "Tester",
+            "bpm": 96.0,
+            "key_sig": 1,
+            "time_sig_num": 4,
+            "time_sig_den": 4,
+            "parts": [{"name": "Violin", "short_name": "Vln.", "gm_program": 40, "is_percussion": false}],
+            "staves": [{
+                "part_index": 0,
+                "clef": "Treble",
+                "measures": [
+                    {"events": [
+                        {"is_rest": false, "duration_type": "Quarter", "dots": 0, "notes": [{"midi_pitch": 67}]},
+                        {"is_rest": false, "duration_type": "Quarter", "dots": 0, "notes": [{"midi_pitch": 69}]},
+                        {"is_rest": false, "duration_type": "Half", "dots": 0, "notes": [{"midi_pitch": 71}]}
+                    ]},
+                    {"events": [
+                        {"is_rest": false, "duration_type": "Whole", "dots": 0, "notes": [{"midi_pitch": 74}]}
+                    ]}
+                ]
+            }]
+        })
+        .to_string();
+
+        let meta_json = engine.load_editable_score_json(&ed).expect("load_editable failed");
+        let meta: ScoreMetadata = serde_json::from_str(&meta_json).unwrap();
+        assert_eq!(meta.title, "OMR Test & Study");
+        assert_eq!(meta.composer, "Tester");
+        assert_eq!(meta.measure_count, 2);
+        assert_eq!(meta.initial_key_sig, 1);
+        assert_eq!(meta.parts[0].gm_program, 40);
+
+        let mscx = engine.export_mscx().expect("export_mscx failed");
+        let mscz = engine.export_mscz().expect("export_mscz failed");
+        assert!(mscx.contains("OMR Test &amp; Study"));
+
+        let reparsed_xml = parser::parse_score(mscx.as_bytes()).expect("reparse mscx failed");
+        let reparsed_zip = parser::parse_score(&mscz).expect("reparse mscz failed");
+        assert_eq!(reparsed_xml.title, "OMR Test & Study");
+        assert_eq!(reparsed_zip.title, "OMR Test & Study");
+        assert_eq!(reparsed_zip.sound_notes.len(), 4);
+        assert_eq!(reparsed_zip.sound_notes[0].midi_pitch, 67);
+        assert_eq!(reparsed_zip.sound_notes[3].midi_pitch, 74);
+
+        // Layout hit-test map works cleanly
+        let lmap: serde_json::Value = serde_json::from_str(&engine.get_editor_layout_map(0.0)).unwrap();
+        assert_eq!(lmap["events"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn test_omr_scan_engraved_sheet_music_image() {
+        // Render a crisp 1-staff 4-measure sheet music frame using our own Leland.otf engraver
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <Division>480</Division>
+    <Part>
+      <Staff id="1"><defaultClef>G</defaultClef></Staff>
+      <trackName>Flute</trackName>
+      <Instrument id="flute"><Channel><program value="73"/></Channel></Instrument>
+    </Part>
+    <Staff id="1">
+      <Measure><voice>
+        <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+        <Chord><durationType>quarter</durationType><Note><pitch>67</pitch><tpc>15</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>69</pitch><tpc>17</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>71</pitch><tpc>19</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>72</pitch><tpc>14</tpc></Note></Chord>
+      </voice></Measure>
+      <Measure><voice>
+        <Chord><durationType>half</durationType><Note><pitch>74</pitch><tpc>16</tpc></Note></Chord>
+        <Chord><durationType>half</durationType><Note><pitch>71</pitch><tpc>19</tpc></Note></Chord>
+      </voice></Measure>
+      <Measure><voice>
+        <Chord><durationType>quarter</durationType><Note><pitch>69</pitch><tpc>17</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>67</pitch><tpc>15</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>65</pitch><tpc>13</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>64</pitch><tpc>18</tpc></Note></Chord>
+      </voice></Measure>
+      <Measure><voice>
+        <Chord><durationType>whole</durationType><Note><pitch>67</pitch><tpc>15</tpc></Note></Chord>
+      </voice></Measure>
+    </Staff>
+  </Score>
+</museScore>"#;
+
+        let mut render_eng = ScoreEngine::new();
+        let cfg = serde_json::json!({
+            "width": 1400, "height": 420, "theme": "StudioCrisp",
+            "display_mode": "Page", "measures_per_screen": 4,
+            "staff_scale": 1.0, "measure_spacing": 1.0, "playhead_ratio": 0.28,
+            "tempo_multiplier": 1.0, "show_header": false, "show_part_names": false,
+            "show_measure_numbers": false, "show_active_highlight": false,
+            "show_progress_bar": false, "show_dynamics": false, "show_clef_divider": false
+        }).to_string();
+        render_eng.set_config(&cfg).unwrap();
+        render_eng.load_score(xml.as_bytes()).unwrap();
+        render_eng.render_frame(0.0);
+        let rgba = render_eng.frame_bytes_slice().to_vec();
+
+        let res = recognize_rgba(
+            &rgba,
+            1400,
+            420,
+            &OmrOptions {
+                threshold: 0.5,
+                deskew: false,
+                title: "Scan Test".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("OMR recognition failed");
+        let stats = &res.stats;
+        let staves_det = stats.staves_detected;
+        let measures_det = stats.measures_detected;
+        let notes_det = stats.notes_detected;
+        eprintln!("OMR self-test stats: {:?}", stats);
+        assert_eq!(staves_det, 1, "expected 1 staff, got {:?}", stats);
+        assert_eq!(measures_det, 4, "expected 4 measures, got {:?}", stats);
+        assert!(notes_det >= 9, "expected >=9 detected notes out of 11, got {:?}", stats);
+
+        // Verify converted score exports to valid .mscz and re-parses
+        let score = editable_to_score(&res.score);
+        let mscz = score_to_mscz(&score).expect("OMR score_to_mscz failed");
+        let reparsed = parser::parse_score(&mscz).expect("OMR mscz reparse failed");
+        assert_eq!(reparsed.title, "Scan Test");
+        assert!(!reparsed.sound_notes.is_empty());
     }
 }

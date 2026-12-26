@@ -1,5 +1,12 @@
 import init, { ScoreEngine } from './wasm/score_engine.js';
-import type { RenderConfig, ScoreMetadata, SoundFontInfo } from './types/models';
+import type {
+  EditableScore,
+  EditorLayoutMap,
+  OmrResult,
+  RenderConfig,
+  ScoreMetadata,
+  SoundFontInfo,
+} from './types/models';
 
 export class EngineBridge {
   private engine: ScoreEngine | null = null;
@@ -24,6 +31,42 @@ export class EngineBridge {
   loadScore(bytes: Uint8Array): ScoreMetadata {
     const json = this.ensure().load_score(bytes);
     return JSON.parse(json) as ScoreMetadata;
+  }
+
+  recognizeImageRgba(
+    rgba: Uint8Array,
+    width: number,
+    height: number,
+    options: { threshold?: number; deskew?: boolean; title?: string; bpm?: number } = {}
+  ): OmrResult {
+    const json = this.ensure().recognize_image_rgba(rgba, width, height, JSON.stringify(options));
+    return JSON.parse(json) as OmrResult;
+  }
+
+  getEditableScore(): EditableScore {
+    return JSON.parse(this.ensure().get_editable_score_json()) as EditableScore;
+  }
+
+  loadEditableScore(score: EditableScore): ScoreMetadata {
+    const json = this.ensure().load_editable_score_json(JSON.stringify(score));
+    return JSON.parse(json) as ScoreMetadata;
+  }
+
+  exportMscx(): string {
+    return this.ensure().export_mscx();
+  }
+
+  exportMscz(): Uint8Array {
+    return this.ensure().export_mscz();
+  }
+
+  getPageCount(): number {
+    return this.ensure().get_page_count();
+  }
+
+  getEditorLayoutMap(timeSec: number): EditorLayoutMap {
+    const json = this.ensure().get_editor_layout_map(timeSec);
+    return JSON.parse(json) as EditorLayoutMap;
   }
 
   loadSoundFont(bytes: Uint8Array, isCustom = false): SoundFontInfo {

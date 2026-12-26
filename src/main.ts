@@ -12,6 +12,7 @@ import {
   type ThemeId,
 } from './types/models';
 import { renderPartsList } from './ui/controls';
+import { createConvertTab } from './ui/convertTab';
 import { createExportModal } from './ui/exportModal';
 
 const bridge = new EngineBridge();
@@ -25,6 +26,7 @@ let scoreMeta: ScoreMetadata | null = null;
 let synthDebounceTimer: number | null = null;
 let exportAbort: AbortController | null = null;
 let toastTimer: number | null = null;
+let activeMode: 'video' | 'convert' = 'video';
 
 // DOM refs
 const previewCanvas = document.getElementById('preview-canvas') as HTMLCanvasElement;
@@ -419,19 +421,25 @@ function wireEvents(): void {
     });
   });
 
-  // Drag & Drop
+  // Drag & Drop (Video tab only)
   let dragDepth = 0;
   window.addEventListener('dragenter', (e) => {
+    if (activeMode !== 'video') return;
     e.preventDefault();
     dragDepth += 1;
     dropOverlay.hidden = false;
   });
-  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('dragover', (e) => {
+    if (activeMode !== 'video') return;
+    e.preventDefault();
+  });
   window.addEventListener('dragleave', () => {
+    if (activeMode !== 'video') return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) dropOverlay.hidden = true;
   });
   window.addEventListener('drop', async (e) => {
+    if (activeMode !== 'video') return;
     e.preventDefault();
     dragDepth = 0;
     dropOverlay.hidden = true;
@@ -487,9 +495,10 @@ function wireEvents(): void {
     player.setVolume(Number(masterVolume.value));
   });
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (Video tab only)
   window.addEventListener('keydown', async (e) => {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    if (activeMode !== 'video') return;
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
     if (!scoreMeta) return;
     if (e.code === 'Space') {
       e.preventDefault();
@@ -503,6 +512,48 @@ function wireEvents(): void {
       const cur = bridge.getMeasureAtTime(player.getCurrentTime());
       player.seek(bridge.getMeasureStartTime(Math.min(scoreMeta.measure_count - 1, cur + 1)));
     }
+  });
+
+  // Top-level Mode Tabs (Video | Convert) — completely isolated workspaces
+  const videoWorkspace = document.getElementById('workspace-video')!;
+  const convertWorkspace = document.getElementById('workspace-convert')!;
+  const videoOnlyEls = Array.from(document.querySelectorAll<HTMLElement>('[data-video-only]'));
+
+  let convertTab: ReturnType<typeof createConvertTab> | null = null;
+  const switchMode = (mode: 'video' | 'convert') => {
+    activeMode = mode;
+    const isVideo = mode === 'video';
+    videoWorkspace.hidden = !isVideo;
+    convertWorkspace.hidden = isVideo;
+    for (const el of videoOnlyEls) {
+      el.hidden = !isVideo;
+    }
+    document.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
+      const on = btn.dataset.mode === mode;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', String(on));
+    });
+    if (!isVideo && player.isPlaying()) {
+      player.pause();
+      syncPlayButton();
+    }
+    if (!isVideo && !convertTab) {
+      convertTab = createConvertTab({
+        showToast,
+        onSendToVideo: (msczBytes, filename) => {
+          switchMode('video');
+          void loadScoreBytes(msczBytes, filename);
+        },
+      });
+    }
+    convertTab?.setActive(!isVideo);
+  };
+
+  document.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.mode === 'convert' ? 'convert' : 'video';
+      switchMode(mode);
+    });
   });
 
   // Inspector tabs

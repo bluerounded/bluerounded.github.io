@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "mp4-muxer": "^5.2.2",
+    "pdfjs-dist": "^6.5.438",
     "webm-muxer": "^5.1.4"
   },
   "devDependencies": {
