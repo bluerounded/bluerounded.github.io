@@ -152,32 +152,63 @@ pub fn recognize_rgba(
         return Err("Invalid image dimensions".to_string());
     }
 
-    // 1. Composite RGBA -> grayscale and optionally downscale ultra-large scans
+    // 1. Composite RGBA -> grayscale, auto-upscaling low-res scans (<1200px wide) by 2x bilinear
+    //    so thin staff lines and small noteheads separate cleanly, and downscaling ultra-large scans.
     let max_dim = 2200usize;
     let scale = if w0 > max_dim {
         max_dim as f32 / w0 as f32
+    } else if w0 < 1200 {
+        (2.0f32).min(max_dim as f32 / w0 as f32)
     } else {
         1.0
     };
     let w = ((w0 as f32 * scale).round() as usize).max(40);
     let h = ((h0 as f32 * scale).round() as usize).max(40);
 
+    let mut g0 = vec![255.0f32; w0 * h0];
+    for i in 0..(w0 * h0) {
+        let idx = i * 4;
+        let a = rgba[idx + 3] as f32 / 255.0;
+        let r = rgba[idx] as f32 * a + 255.0 * (1.0 - a);
+        let g = rgba[idx + 1] as f32 * a + 255.0 * (1.0 - a);
+        let b = rgba[idx + 2] as f32 * a + 255.0 * (1.0 - a);
+        g0[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+
     let mut gray = vec![255u8; w * h];
-    for y in 0..h {
-        let sy = ((y as f32 / scale) as usize).min(h0 - 1);
-        for x in 0..w {
-            let sx = ((x as f32 / scale) as usize).min(w0 - 1);
-            let idx = (sy * w0 + sx) * 4;
-            let a = rgba[idx + 3] as f32 / 255.0;
-            let r = rgba[idx] as f32 * a + 255.0 * (1.0 - a);
-            let g = rgba[idx + 1] as f32 * a + 255.0 * (1.0 - a);
-            let b = rgba[idx + 2] as f32 * a + 255.0 * (1.0 - a);
-            gray[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+    if w == w0 && h == h0 {
+        for i in 0..gray.len() {
+            gray[i] = g0[i].round().clamp(0.0, 255.0) as u8;
+        }
+    } else {
+        let sx_scale = (w0 as f32 - 1.0) / (w as f32 - 1.0).max(1.0);
+        let sy_scale = (h0 as f32 - 1.0) / (h as f32 - 1.0).max(1.0);
+        for y in 0..h {
+            let fy = y as f32 * sy_scale;
+            let y0 = (fy.floor() as usize).min(h0 - 1);
+            let y1 = (y0 + 1).min(h0 - 1);
+            let wy = fy - y0 as f32;
+            for x in 0..w {
+                let fx = x as f32 * sx_scale;
+                let x0 = (fx.floor() as usize).min(w0 - 1);
+                let x1 = (x0 + 1).min(w0 - 1);
+                let wx = fx - x0 as f32;
+                let v00 = g0[y0 * w0 + x0];
+                let v10 = g0[y0 * w0 + x1];
+                let v01 = g0[y1 * w0 + x0];
+                let v11 = g0[y1 * w0 + x1];
+                let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
+                    + (v01 * (1.0 - wx) + v11 * wx) * wy;
+                gray[y * w + x] = v.round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
 
-    // 2. Adaptive integral-image thresholding
-    let mut bin = adaptive_threshold(&gray, w, h, options.threshold.clamp(0.0, 1.0));
+    // 2. Hybrid Otsu (clean print/PDF, sharp staff lines) / Sauvola (uneven lighting) binarization.
+    //    If no staves are found on a bright uniform digital page (e.g. faint antialiased gray staff
+    //    lines like StudioCrisp), automatically retry with a softer faint-line threshold.
+    let th_opt = options.threshold.clamp(0.0, 1.0);
+    let (mut bin, is_uniform_white) = binarize_hybrid(&gray, w, h, th_opt, false);
 
     // 3. Optional deskew angle sweep (-2.8° .. +2.8°)
     let mut deskew_deg = 0.0f32;
@@ -189,8 +220,16 @@ pub fn recognize_rgba(
         }
     }
 
-    // 4. Detect 5-line staves
+    // 4. Detect 5-line staves (with faint-line retry for light-gray antialiased digital renders)
     let mut staves = detect_staves(&bin, w, h);
+    if staves.is_empty() && is_uniform_white {
+        let (soft_bin, _) = binarize_hybrid(&gray, w, h, th_opt, true);
+        let soft_staves = detect_staves(&soft_bin, w, h);
+        if !soft_staves.is_empty() {
+            bin = soft_bin;
+            staves = soft_staves;
+        }
+    }
     if staves.is_empty() {
         return Err("No staff lines detected".to_string());
     }
@@ -583,42 +622,128 @@ pub fn recognize_rgba(
     })
 }
 
-fn adaptive_threshold(gray: &[u8], w: usize, h: usize, threshold_opt: f32) -> Vec<u8> {
-    // Integral image of size (w+1)*(h+1)
-    let iw = w + 1;
-    let mut integral = vec![0u64; iw * (h + 1)];
-    for y in 0..h {
-        let mut row_sum = 0u64;
-        for x in 0..w {
-            row_sum += gray[y * w + x] as u64;
-            integral[(y + 1) * iw + (x + 1)] = integral[y * iw + (x + 1)] + row_sum;
+fn otsu_threshold(gray: &[u8]) -> u8 {
+    let mut hist = [0u64; 256];
+    for &g in gray {
+        hist[g as usize] += 1;
+    }
+    let total = gray.len() as f64;
+    let mut sum_all = 0.0f64;
+    for (i, &c) in hist.iter().enumerate() {
+        sum_all += (i as f64) * (c as f64);
+    }
+    let mut w_bg = 0.0f64;
+    let mut sum_bg = 0.0f64;
+    let mut best_var = -1.0f64;
+    let mut best_t = 128u8;
+    for t in 0..256 {
+        w_bg += hist[t] as f64;
+        if w_bg == 0.0 {
+            continue;
+        }
+        let w_fg = total - w_bg;
+        if w_fg == 0.0 {
+            break;
+        }
+        sum_bg += (t as f64) * (hist[t] as f64);
+        let m_bg = sum_bg / w_bg;
+        let m_fg = (sum_all - sum_bg) / w_fg;
+        let var = w_bg * w_fg * (m_bg - m_fg) * (m_bg - m_fg);
+        if var > best_var {
+            best_var = var;
+            best_t = t as u8;
         }
     }
+    best_t
+}
 
-    let r = (w.min(h) / 36).clamp(12, 36);
-    // threshold_opt: 0.0 -> sensitive (small bias 0.04), 0.5 -> balanced (0.11), 1.0 -> strict (0.18)
-    let bias = 0.04 + threshold_opt * 0.14;
-    let hard_white = (244.0 - threshold_opt * 32.0) as u8;
-
+fn binarize_sauvola(gray: &[u8], w: usize, h: usize, win_r: usize, k: f32) -> Vec<u8> {
+    let iw = w + 1;
+    let mut sum = vec![0u64; iw * (h + 1)];
+    let mut sq = vec![0u64; iw * (h + 1)];
+    for y in 0..h {
+        let mut rs = 0u64;
+        let mut rq = 0u64;
+        for x in 0..w {
+            let v = gray[y * w + x] as u64;
+            rs += v;
+            rq += v * v;
+            sum[(y + 1) * iw + (x + 1)] = sum[y * iw + (x + 1)] + rs;
+            sq[(y + 1) * iw + (x + 1)] = sq[y * iw + (x + 1)] + rq;
+        }
+    }
     let mut out = vec![0u8; w * h];
     for y in 0..h {
-        let y0 = y.saturating_sub(r);
-        let y1 = (y + r + 1).min(h);
+        let y0 = y.saturating_sub(win_r);
+        let y1 = (y + win_r + 1).min(h);
         for x in 0..w {
-            let x0 = x.saturating_sub(r);
-            let x1 = (x + r + 1).min(w);
-            let area = ((x1 - x0) * (y1 - y0)) as f32;
-            let sum = integral[y1 * iw + x1] + integral[y0 * iw + x0]
-                - integral[y1 * iw + x0]
-                - integral[y0 * iw + x1];
-            let mean = sum as f32 / area;
-            let g = gray[y * w + x];
-            if g < hard_white && (g as f32) < mean * (1.0 - bias) {
+            let x0 = x.saturating_sub(win_r);
+            let x1 = (x + win_r + 1).min(w);
+            let n = ((x1 - x0) * (y1 - y0)) as f32;
+            let s = (sum[y1 * iw + x1] + sum[y0 * iw + x0] - sum[y1 * iw + x0] - sum[y0 * iw + x1]) as f32;
+            let q = (sq[y1 * iw + x1] + sq[y0 * iw + x0] - sq[y1 * iw + x0] - sq[y0 * iw + x1]) as f32;
+            let mean = s / n;
+            let var = (q / n - mean * mean).max(0.0);
+            let std = var.sqrt();
+            let thresh = mean * (1.0 + k * (std / 128.0 - 1.0));
+            if (gray[y * w + x] as f32) < thresh {
                 out[y * w + x] = 1;
             }
         }
     }
     out
+}
+
+fn binarize_hybrid(
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    threshold_opt: f32,
+    faint_line_fallback: bool,
+) -> (Vec<u8>, bool) {
+    // Check 4x4 grid background (85th percentile) spread to distinguish uniform prints/PDFs
+    // from unevenly lit camera photos.
+    let mut p85s = Vec::with_capacity(16);
+    let gw = (w / 4).max(1);
+    let gh = (h / 4).max(1);
+    for gy in 0..4 {
+        for gx in 0..4 {
+            let mut vals = Vec::new();
+            let y0 = gy * gh;
+            let y1 = ((gy + 1) * gh).min(h);
+            let x0 = gx * gw;
+            let x1 = ((gx + 1) * gw).min(w);
+            for y in (y0..y1).step_by(4) {
+                for x in (x0..x1).step_by(4) {
+                    vals.push(gray[y * w + x]);
+                }
+            }
+            if !vals.is_empty() {
+                vals.sort_unstable();
+                p85s.push(vals[vals.len() * 85 / 100] as f32);
+            }
+        }
+    }
+    let min_bg = p85s.iter().cloned().fold(255.0f32, f32::min);
+    let max_bg = p85s.iter().cloned().fold(0.0f32, f32::max);
+    let spread = max_bg - min_bg;
+
+    if spread < 22.0 {
+        let otsu = otsu_threshold(gray) as f32;
+        let is_white = max_bg >= 242.0;
+        let base = if faint_line_fallback {
+            otsu.max(218.0)
+        } else {
+            // Keep sharp true Otsu on black-ink scans so staff lines don't bloat into noteheads
+            otsu.clamp(128.0, 200.0)
+        };
+        let eff = (base + (0.5 - threshold_opt) * 44.0).clamp(110.0, 238.0) as u8;
+        (gray.iter().map(|&g| if g < eff { 1 } else { 0 }).collect(), is_white)
+    } else {
+        let r = (w.min(h) / 36).clamp(14, 42);
+        let k = (0.10 + threshold_opt * 0.22).clamp(0.08, 0.36);
+        (binarize_sauvola(gray, w, h, r, k), false)
+    }
 }
 
 fn estimate_skew_deg(bin: &[u8], w: usize, h: usize) -> f32 {
@@ -691,166 +816,212 @@ fn rotate_binary(bin: &[u8], w: usize, h: usize, deg: f32) -> Vec<u8> {
     out
 }
 
-fn detect_staves(bin: &[u8], w: usize, h: usize) -> Vec<StaffBand> {
-    let mut row_counts = vec![0usize; h];
+fn compute_staff_row_scores(bin: &[u8], w: usize, h: usize) -> (Vec<f32>, Vec<usize>, Vec<usize>) {
+    let min_run = (w as f32 * 0.032).round().clamp(14.0, 56.0) as usize;
+    let gap_tol = (w as f32 * 0.0025).round().clamp(1.0, 3.0) as usize;
+    let mut scores = vec![0.0f32; h];
+    let mut lxs = vec![0usize; h];
+    let mut rxs = vec![0usize; h];
     for y in 0..h {
         let row = &bin[y * w..(y + 1) * w];
-        row_counts[y] = row.iter().map(|&v| v as usize).sum();
+        let mut long_px = 0usize;
+        let mut in_run = false;
+        let mut run_x0 = 0usize;
+        let mut last_dark = 0usize;
+        let mut dark_cnt = 0usize;
+        let mut gap = 0usize;
+        let mut lx = w;
+        let mut rx = 0usize;
+        for x in 0..w {
+            if row[x] != 0 {
+                if !in_run {
+                    in_run = true;
+                    run_x0 = x;
+                    dark_cnt = 1;
+                } else {
+                    dark_cnt += 1;
+                }
+                last_dark = x;
+                gap = 0;
+            } else if in_run {
+                gap += 1;
+                if gap > gap_tol {
+                    if last_dark - run_x0 + 1 >= min_run {
+                        long_px += dark_cnt;
+                        lx = lx.min(run_x0);
+                        rx = rx.max(last_dark);
+                    }
+                    in_run = false;
+                }
+            }
+        }
+        if in_run && last_dark - run_x0 + 1 >= min_run {
+            long_px += dark_cnt;
+            lx = lx.min(run_x0);
+            rx = rx.max(last_dark);
+        }
+        scores[y] = long_px as f32 / w as f32;
+        lxs[y] = if rx > lx { lx } else { 0 };
+        rxs[y] = rx;
     }
-    let max_row = *row_counts.iter().max().unwrap_or(&0);
-    if max_row < w / 6 {
+    (scores, lxs, rxs)
+}
+
+fn detect_staves(bin: &[u8], w: usize, h: usize) -> Vec<StaffBand> {
+    let (scores, lxs, rxs) = compute_staff_row_scores(bin, w, h);
+    let max_score = scores.iter().cloned().fold(0.0f32, f32::max);
+    if max_score < 0.35 {
         return Vec::new();
     }
 
-    let line_thresh = (w as f32 * 0.24).min(max_row as f32 * 0.55).max(w as f32 * 0.16) as usize;
-    let gap_tol = (w as f32 * 0.003).round().clamp(1.0, 3.0) as usize;
-    let min_long_run = (w as f32 * 0.025).round().clamp(16.0, 36.0) as usize;
-    let min_longest_run = (w as f32 * 0.07).round().clamp(40.0, 120.0) as usize;
-    let max_thick = (h as f32 * 0.015).clamp(4.0, 12.0);
-    let mut bands: Vec<(f32, f32, usize, usize)> = Vec::new(); // (cy, thick, left_x, right_x)
-    let mut y = 0usize;
-    while y < h {
-        if row_counts[y] >= line_thresh {
-            let y0 = y;
-            while y < h && row_counts[y] >= line_thresh {
-                y += 1;
+    let at = |y: f32| -> f32 {
+        let yi = y.round() as isize;
+        let mut best = 0.0f32;
+        for d in -1..=1 {
+            let yy = yi + d;
+            if yy >= 0 && (yy as usize) < h {
+                best = best.max(scores[yy as usize]);
             }
-            let y1 = y - 1;
-            let thick = (y1 - y0 + 1) as f32;
-            // Reject very thick solid bars (headers, borders, beamed chords)
-            if thick <= max_thick {
-                // Real staff lines consist predominantly of long continuous horizontal runs
-                // (even if adaptive thresholding creates small halos next to noteheads).
-                // Text, TOC rows, dotted leaders, and dashed cover rules break into short runs.
-                let mut total_dark = 0usize;
-                let mut long_run_dark = 0usize;
-                let mut longest_run = 0usize;
-                let mut band_lx = w;
-                let mut band_rx = 0usize;
+        }
+        best
+    };
 
-                let mut in_run = false;
-                let mut cur_lx = 0usize;
-                let mut cur_last_dark = 0usize;
-                let mut cur_dark = 0usize;
-                let mut cur_gap = 0usize;
+    let min_sp = 6.0f32.max(h as f32 * 0.0045);
+    let max_sp = (h as f32 * 0.08).min(64.0);
+    let mut sp_steps = Vec::new();
+    let mut sp_v = min_sp;
+    while sp_v <= max_sp {
+        sp_steps.push(sp_v);
+        sp_v += 0.5;
+    }
 
-                let flush_run = |cur_lx: usize,
-                                 cur_last_dark: usize,
-                                 cur_dark: usize,
-                                 long_run_dark: &mut usize,
-                                 longest_run: &mut usize| {
-                    let span = cur_last_dark.saturating_sub(cur_lx) + 1;
-                    if span > *longest_run {
-                        *longest_run = span;
-                    }
-                    if span >= min_long_run {
-                        *long_run_dark += cur_dark;
-                    }
-                };
-
-                for x in 0..w {
-                    let mut col_dark = false;
-                    for yy in y0..=y1 {
-                        if bin[yy * w + x] != 0 {
-                            col_dark = true;
-                            break;
-                        }
-                    }
-                    if col_dark {
-                        total_dark += 1;
-                        band_lx = band_lx.min(x);
-                        band_rx = band_rx.max(x);
-                        if !in_run {
-                            in_run = true;
-                            cur_lx = x;
-                            cur_dark = 1;
-                        } else {
-                            cur_dark += 1;
-                        }
-                        cur_last_dark = x;
-                        cur_gap = 0;
-                    } else if in_run {
-                        cur_gap += 1;
-                        if cur_gap > gap_tol {
-                            flush_run(cur_lx, cur_last_dark, cur_dark, &mut long_run_dark, &mut longest_run);
-                            in_run = false;
-                        }
-                    }
-                }
-                if in_run {
-                    flush_run(cur_lx, cur_last_dark, cur_dark, &mut long_run_dark, &mut longest_run);
-                }
-
-                let span_w = band_rx.saturating_sub(band_lx) + 1;
-                let long_ratio = if total_dark > 0 {
-                    long_run_dark as f32 / total_dark as f32
-                } else {
-                    0.0
-                };
-                let coverage = if span_w > 0 {
-                    total_dark as f32 / span_w as f32
-                } else {
-                    0.0
-                };
-                if span_w > w / 5
-                    && longest_run >= min_longest_run
-                    && long_ratio >= 0.55
-                    && coverage >= 0.65
-                {
-                    let cy = (y0 + y1) as f32 * 0.5;
-                    bands.push((cy, thick, band_lx, band_rx));
-                }
+    // 5-line periodic comb matched filter over (y_top, staff_space).
+    // Robust to dense beams, double-stops, thick antialiased lines, and low-res scans.
+    let mut cands: Vec<(f32, f32, f32)> = Vec::new();
+    for y0_i in 0..h {
+        if scores[y0_i] < 0.30 {
+            continue;
+        }
+        let y0 = y0_i as f32;
+        for &sp in &sp_steps {
+            if y0 + 4.0 * sp >= (h - 1) as f32 {
+                break;
             }
-        } else {
-            y += 1;
+            let l_vals = [
+                at(y0),
+                at(y0 + sp),
+                at(y0 + 2.0 * sp),
+                at(y0 + 3.0 * sp),
+                at(y0 + 4.0 * sp),
+            ];
+            let min_line = l_vals.iter().cloned().fold(1.0f32, f32::min);
+            if min_line < 0.28 {
+                continue;
+            }
+            let line_sum: f32 = l_vals.iter().sum();
+            let mid_sum: f32 = (0..4)
+                .map(|k| {
+                    let ym = (y0 + (k as f32 + 0.5) * sp).round() as usize;
+                    scores[ym.min(h - 1)]
+                })
+                .sum();
+            if mid_sum > line_sum * 0.52 {
+                continue;
+            }
+            let contrast = line_sum / 5.0 - mid_sum / 4.0;
+            if contrast < 0.24 {
+                continue;
+            }
+            let comb = line_sum - mid_sum * 0.9;
+            cands.push((comb, y0, sp));
         }
     }
 
-    // Group consecutive 5 evenly-spaced, aligned, thin bands into staves
-    let max_edge_drift = (w as f32 * 0.08).max(16.0) as usize;
+    cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let max_drift = (w as f32 * 0.09).max(20.0) as usize;
     let mut staves: Vec<StaffBand> = Vec::new();
-    let mut i = 0usize;
-    while i + 4 < bands.len() {
-        let g = &bands[i..i + 5];
-        let gaps = [
-            g[1].0 - g[0].0,
-            g[2].0 - g[1].0,
-            g[3].0 - g[2].0,
-            g[4].0 - g[3].0,
-        ];
-        let mut sorted_gaps = gaps;
-        sorted_gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median_sp = (sorted_gaps[1] + sorted_gaps[2]) * 0.5;
-        let line_thick = g.iter().map(|b| b.1).sum::<f32>() / 5.0;
 
-        let min_lx = g.iter().map(|b| b.2).min().unwrap_or(0);
-        let max_lx = g.iter().map(|b| b.2).max().unwrap_or(0);
-        let min_rx = g.iter().map(|b| b.3).min().unwrap_or(0);
-        let max_rx = g.iter().map(|b| b.3).max().unwrap_or(0);
-        let aligned = max_lx.saturating_sub(min_lx) <= max_edge_drift
-            && max_rx.saturating_sub(min_rx) <= max_edge_drift;
-
-        let valid_sp = median_sp >= 4.0 && median_sp <= h as f32 * 0.12;
-        let thin_enough = line_thick <= median_sp * 0.45;
-        let regular = gaps
-            .iter()
-            .all(|&d| d >= median_sp * 0.76 && d <= median_sp * 1.26);
-
-        if valid_sp && thin_enough && regular && aligned {
-            staves.push(StaffBand {
-                lines: [g[0].0, g[1].0, g[2].0, g[3].0, g[4].0],
-                space: median_sp,
-                line_thick,
-                left_x: min_lx,
-                right_x: max_rx,
-                barlines: Vec::new(),
-            });
-            i += 5;
-        } else {
-            i += 1;
+    for (_sc, y0, sp) in cands {
+        let cy = y0 + 2.0 * sp;
+        let overlaps = staves.iter().any(|s| {
+            let pcy = (s.lines[0] + s.lines[4]) * 0.5;
+            (cy - pcy).abs() < sp.max(s.space) * 4.2
+        });
+        if overlaps {
+            continue;
         }
+        let win = (sp * 0.30).round().max(2.0) as isize;
+        let mut lines = [0.0f32; 5];
+        let mut lx_list = [0usize; 5];
+        let mut rx_list = [0usize; 5];
+        let mut thick_sum = 0.0f32;
+        let mut valid = true;
+        for k in 0..5 {
+            let approx = (y0 + k as f32 * sp).round() as isize;
+            let mut wsum = 0.0f32;
+            let mut wy = 0.0f32;
+            let mut peak_y = approx;
+            let mut peak_s = 0.0f32;
+            let mut active = 0usize;
+            for yy in (approx - win)..=(approx + win) {
+                if yy >= 0 && (yy as usize) < h {
+                    let s = scores[yy as usize];
+                    if s > peak_s {
+                        peak_s = s;
+                        peak_y = yy;
+                    }
+                    if s >= 0.25 {
+                        wsum += s;
+                        wy += yy as f32 * s;
+                        active += 1;
+                    }
+                }
+            }
+            if wsum <= 0.0 || peak_s < 0.28 {
+                valid = false;
+                break;
+            }
+            lines[k] = wy / wsum;
+            lx_list[k] = lxs[peak_y as usize];
+            rx_list[k] = rxs[peak_y as usize];
+            thick_sum += active as f32;
+        }
+        if !valid {
+            continue;
+        }
+        // Reject misaligned horizontal cover-page rules / pyramid dividers
+        let min_lx = *lx_list.iter().min().unwrap();
+        let max_lx = *lx_list.iter().max().unwrap();
+        let min_rx = *rx_list.iter().min().unwrap();
+        let max_rx = *rx_list.iter().max().unwrap();
+        if max_lx.saturating_sub(min_lx) > max_drift || max_rx.saturating_sub(min_rx) > max_drift {
+            continue;
+        }
+        let refined_sp = (lines[4] - lines[0]) * 0.25;
+        let avg_thick = (thick_sum / 5.0).max(1.0);
+        if refined_sp < 4.0 || avg_thick > refined_sp * 0.62 {
+            continue;
+        }
+        lx_list.sort();
+        rx_list.sort();
+        staves.push(StaffBand {
+            lines,
+            space: refined_sp,
+            line_thick: avg_thick,
+            left_x: lx_list[2].saturating_sub(2),
+            right_x: (rx_list[2] + 2).min(w - 1),
+            barlines: Vec::new(),
+        });
     }
 
+    staves.sort_by(|a, b| a.lines[0].partial_cmp(&b.lines[0]).unwrap_or(std::cmp::Ordering::Equal));
+    // Reject stray tiny footnote incipits (e.g. `*) orig.`) that don't match page staff spacing
+    if staves.len() >= 3 {
+        let mut sps: Vec<f32> = staves.iter().map(|s| s.space).collect();
+        sps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_sp = sps[sps.len() / 2];
+        staves.retain(|s| s.space >= med_sp * 0.72 && s.space <= med_sp * 1.35);
+    }
     staves
 }
 
@@ -904,9 +1075,44 @@ fn estimate_staves_per_system(groups: &[Vec<usize>]) -> usize {
 fn remove_staff_lines(bin: &[u8], w: usize, h: usize, staves: &[StaffBand]) -> Vec<u8> {
     let mut out = bin.to_vec();
     for st in staves {
-        let max_run = (st.line_thick * 1.85).ceil().max(3.0) as usize;
         let x0 = st.left_x.saturating_sub(2);
         let x1 = (st.right_x + 2).min(w - 1);
+        // Measure the true median vertical thickness of bare staff lines (avoiding thick
+        // antialiased comb windows that could overestimate line thickness and erase noteheads).
+        let mut run_samples: Vec<usize> = Vec::new();
+        let step_x = ((x1 - x0) / 120).max(1);
+        for &ly in &st.lines {
+            let yi = (ly.round() as isize).clamp(0, (h - 1) as isize) as usize;
+            let mut x = x0;
+            while x <= x1 {
+                if bin[yi * w + x] != 0 {
+                    let mut top = yi;
+                    while top > 0 && bin[(top - 1) * w + x] != 0 && yi - top < 20 {
+                        top -= 1;
+                    }
+                    let mut bot = yi;
+                    while bot + 1 < h && bin[(bot + 1) * w + x] != 0 && bot - yi < 20 {
+                        bot += 1;
+                    }
+                    let run = bot - top + 1;
+                    if run <= (st.space * 0.65).ceil() as usize {
+                        run_samples.push(run);
+                    }
+                }
+                x += step_x;
+            }
+        }
+        let true_thick = if !run_samples.is_empty() {
+            run_samples.sort_unstable();
+            run_samples[run_samples.len() / 2] as f32
+        } else {
+            st.line_thick.min(st.space * 0.30)
+        };
+        let max_run = (true_thick * 1.40)
+            .ceil()
+            .min((st.space * 0.65).floor())
+            .max(2.0) as usize;
+
         for &ly in &st.lines {
             let cy = ly.round() as isize;
             for x in x0..=x1 {
@@ -1002,9 +1208,34 @@ fn detect_barlines(bin: &[u8], w: usize, h: usize, st: &StaffBand) -> Vec<f32> {
                         }
                     }
                 }
-                let max_flank = (st.space * 0.55).ceil() as usize;
+                let max_flank = (st.space * 0.42).ceil() as usize;
                 let is_outer_edge = bx0 <= x0 + (st.space * 0.5) as usize || bx1 + (st.space * 0.8) as usize >= x1;
-                if is_outer_edge || (left_nonline <= max_flank && right_nonline <= max_flank) {
+                // A note stem on a ledger note continues vertically well above lines[0] or below lines[4]
+                let mut stem_above = 0usize;
+                let mut stem_below = 0usize;
+                let ext_h = (st.space * 1.15).round().max(4.0) as usize;
+                if y0 >= 3 {
+                    let ay0 = y0.saturating_sub(ext_h + 2);
+                    let ay1 = y0.saturating_sub(2);
+                    for y in ay0..=ay1 {
+                        if (bx0..=bx1).any(|xx| bin[y * w + xx] != 0) {
+                            stem_above += 1;
+                        }
+                    }
+                }
+                if y1 + 3 < h {
+                    let by0 = (y1 + 2).min(h - 1);
+                    let by1 = (y1 + ext_h + 2).min(h - 1);
+                    for y in by0..=by1 {
+                        if (bx0..=bx1).any(|xx| bin[y * w + xx] != 0) {
+                            stem_below += 1;
+                        }
+                    }
+                }
+                let is_passing_stem = (stem_above >= (ext_h as f32 * 0.72) as usize && stem_below < 3)
+                    || (stem_below >= (ext_h as f32 * 0.72) as usize && stem_above < 3);
+
+                if is_outer_edge || (!is_passing_stem && left_nonline <= max_flank && right_nonline <= max_flank) {
                     raw_bars.push((bx0 + bx1) as f32 * 0.5);
                 }
             }
@@ -1072,31 +1303,44 @@ fn detect_header_end_x(nostaff: &[u8], w: usize, h: usize, st: &StaffBand, mx0: 
 }
 
 fn guess_clef(nostaff: &[u8], w: usize, h: usize, st: &StaffBand) -> ClefType {
+    let sp = st.space;
     let x0 = st.left_x;
-    let x1 = (st.left_x + (st.space * 3.4).round() as usize).min(w - 1);
-    let y0 = (st.top_y() - st.space * 2.2).max(0.0) as usize;
-    let y1 = (st.bot_y() + st.space * 2.2).min((h - 1) as f32) as usize;
+    let x1 = (st.left_x + (sp * 3.8).round() as usize).min(w - 1);
+    let y_above = (st.top_y() - sp * 1.6).max(0.0) as usize;
+    let y_below = (st.bot_y() + sp * 1.6).min((h - 1) as f32) as usize;
+    let y_top = st.top_y().round().max(0.0) as usize;
+    let y_bot = (st.bot_y().round() as usize).min(h - 1);
+    let y_mid = ((y_top + y_bot) / 2).min(h - 1);
 
-    let mut above_ink = 0usize;
-    let mut below_ink = 0usize;
-    let top_cut = st.top_y().round() as usize;
-    let bot_cut = st.bot_y().round() as usize;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            if nostaff[y * w + x] != 0 {
-                if y < top_cut {
-                    above_ink += 1;
-                } else if y > bot_cut {
-                    below_ink += 1;
+    let count = |xa: usize, xb: usize, ya: usize, yb: usize| -> usize {
+        if yb < ya || xb < xa {
+            return 0;
+        }
+        let mut c = 0usize;
+        for y in ya..=yb {
+            for x in xa..=xb {
+                if nostaff[y * w + x] != 0 {
+                    c += 1;
                 }
             }
         }
-    }
-    // Treble clef extends well above top line AND below bottom line; bass stays inside upper half
-    if above_ink + below_ink > (st.space * st.space * 0.35) as usize {
+        c
+    };
+    let above_ink = count(x0, x1, y_above, y_top.saturating_sub(1));
+    let below_ink = count(x0, x1, (y_bot + 1).min(h - 1), y_below);
+    let upper_half = count(x0, x1, y_top, y_mid);
+    let lower_half = count(x0, x1, y_mid, y_bot);
+    let total_staff = (upper_half + lower_half).max(1) as f32;
+    let protrude_ratio = (above_ink + below_ink) as f32 / total_staff;
+
+    // Treble G-clef protrudes substantially above line 0 AND below line 4.
+    // Bass F-clef concentrates inside the upper lines (0..3) with minimal protrusion.
+    if protrude_ratio >= 0.16 {
         ClefType::Treble
-    } else {
+    } else if upper_half as f32 > lower_half as f32 * 1.15 {
         ClefType::Bass
+    } else {
+        ClefType::Treble
     }
 }
 
@@ -1196,48 +1440,57 @@ fn recognize_measure_symbols(
         }
 
         // Open/hollow notehead (half or whole)
+        // Inside the staff allow stemless whole notes; outside require reasonable ledger range.
+        let in_core_staff = abs_cy >= st.top_y() - sp * 1.15 && abs_cy <= st.bot_y() + sp * 1.15;
+        let in_ledger_zone = abs_cy >= st.top_y() - sp * 3.6 && abs_cy <= st.bot_y() + sp * 2.8;
         let is_open_dims = bw >= sp * 0.80 && bw <= sp * 2.25 && bh >= sp * 0.64 && bh <= sp * 1.42;
-        if is_open_dims && fill >= 0.20 && fill <= 0.64 && has_bright_hole(&sym, mw, &b) {
+        if is_open_dims && in_ledger_zone && fill >= 0.20 && fill <= 0.64 && has_bright_hole(&sym, mw, &b) {
             let stem_idx = find_attached_stem(&b, &stems, sp);
-            let dur = if stem_idx.is_some() {
-                DurationType::Half
-            } else {
-                DurationType::Whole
-            };
-            notes.push(RawNote {
-                cx: abs_cx,
-                cy: abs_cy,
-                open: true,
-                stem_idx,
-                dotted: false,
-                accidental: None,
-                duration: dur,
-                bx: x0 + b.min_x,
-                by: y0 + b.min_y,
-                bw: b.w(),
-                bh: b.h(),
-            });
-            continue;
+            if in_core_staff || stem_idx.is_some() {
+                let dur = if stem_idx.is_some() {
+                    DurationType::Half
+                } else {
+                    DurationType::Whole
+                };
+                notes.push(RawNote {
+                    cx: abs_cx,
+                    cy: abs_cy,
+                    open: true,
+                    stem_idx,
+                    dotted: false,
+                    accidental: None,
+                    duration: dur,
+                    bx: x0 + b.min_x,
+                    by: y0 + b.min_y,
+                    bw: b.w(),
+                    bh: b.h(),
+                });
+                continue;
+            }
         }
 
         // Filled notehead (quarter / eighth / sixteenth)
+        // Outside the staff corridor, require an attached stem so dynamics (mp/ff/fz), hairpins,
+        // tempo words (risoluto/rit.), trills, and standalone fingerings are ignored.
         let is_filled_dims = bw >= sp * 0.68 && bw <= sp * 1.85 && bh >= sp * 0.58 && bh <= sp * 1.45;
-        if is_filled_dims && fill >= 0.44 {
+        if is_filled_dims && in_ledger_zone && fill >= 0.44 {
             let stem_idx = find_attached_stem(&b, &stems, sp);
-            notes.push(RawNote {
-                cx: abs_cx,
-                cy: abs_cy,
-                open: false,
-                stem_idx,
-                dotted: false,
-                accidental: None,
-                duration: DurationType::Quarter,
-                bx: x0 + b.min_x,
-                by: y0 + b.min_y,
-                bw: b.w(),
-                bh: b.h(),
-            });
-            continue;
+            if in_core_staff || stem_idx.is_some() {
+                notes.push(RawNote {
+                    cx: abs_cx,
+                    cy: abs_cy,
+                    open: false,
+                    stem_idx,
+                    dotted: false,
+                    accidental: None,
+                    duration: DurationType::Quarter,
+                    bx: x0 + b.min_x,
+                    by: y0 + b.min_y,
+                    bw: b.w(),
+                    bh: b.h(),
+                });
+                continue;
+            }
         }
 
         // Tall stacked filled noteheads (chord cluster touching on a stem)
