@@ -441,12 +441,16 @@
           </div>
 
           <div class="conv-toolbar-group">
-            <label class="conv-inline-slider" for="conv-threshold">
+            <div class="conv-engine-toggle" role="radiogroup" aria-label="Engine">
+              <button id="conv-engine-ml" class="conv-engine-btn active" type="button" data-engine="ml" aria-checked="true" role="radio">ML</button>
+              <button id="conv-engine-fast" class="conv-engine-btn" type="button" data-engine="fast" aria-checked="false" role="radio">Fast</button>
+            </div>
+            <label class="conv-inline-slider" for="conv-threshold" data-fast-only hidden>
               <span>Threshold</span>
               <input id="conv-threshold" type="range" min="0" max="1" step="0.05" value="0.5" />
               <span id="conv-threshold-val" class="mono">50%</span>
             </label>
-            <label class="conv-inline-toggle" for="conv-deskew">
+            <label class="conv-inline-toggle" for="conv-deskew" data-fast-only hidden>
               <input id="conv-deskew" type="checkbox" checked />
               <span>Deskew</span>
             </label>
@@ -487,7 +491,10 @@
             </div>
 
             <div id="conv-scanning" class="conv-scanning" hidden>
-              <span class="mono">Scanning…</span>
+              <div class="conv-scan-card">
+                <span id="conv-scan-label" class="mono">Scanning…</span>
+                <button id="conv-scan-cancel" class="btn btn-ghost btn-sm" type="button" hidden>Cancel</button>
+              </div>
             </div>
           </section>
 
@@ -567,6 +574,7 @@
                 <button id="conv-page-prev" class="icon-btn icon-btn-sm" type="button" disabled aria-label="Previous page">&lsaquo;</button>
                 <span id="conv-page-label" class="mono">1 / 1</span>
                 <button id="conv-page-next" class="icon-btn icon-btn-sm" type="button" disabled aria-label="Next page">&rsaquo;</button>
+                <a class="conv-credits-link mono" href="https://github.com/bluerounded/bluerounded.github.io/blob/main/NOTICE" target="_blank" rel="noopener">NOTICE</a>
               </div>
             </div>
 

@@ -15,7 +15,11 @@ export default defineConfig({
     outDir: 'dist',
     assetsInlineLimit: 0,
   },
+  worker: {
+    format: 'es',
+  },
   optimizeDeps: {
-    exclude: ['./src/wasm/score_engine.js'],
+    exclude: ['./src/wasm/score_engine.js', 'homr-web', 'onnxruntime-web'],
+    include: ['homr-web > @techstark/opencv-js'],
   },
 });

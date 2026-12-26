@@ -1,5 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { createRecognizer, staffInPage, type Progress, type Recognizer } from 'homr-web';
 
 import { AudioPlayer } from '../audioPlayer';
 import { EngineBridge } from '../engine';
@@ -17,6 +18,10 @@ import {
 } from '../types/models';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+// CORS-enabled mirror of homr-web@0.6.3 ONNX checkpoints (CC BY-SA 4.0) and onnxruntime-web WASM
+const HOMR_MODEL_BASE_URL = 'https://huggingface.co/lemonC-C/chandi-omr-models/resolve/main';
+const ORT_WASM_PATHS = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/';
 
 interface Selection {
   staffIndex: number;
@@ -162,6 +167,9 @@ export function createConvertTab(opts: {
   let showOverlay = true;
   let scanThreshold = 0.5;
   let scanDeskew = true;
+  let scanEngine: 'ml' | 'fast' = 'ml';
+  let mlRecognizer: Recognizer | null = null;
+  let mlAbort: AbortController | null = null;
   let playTimeSec = 0;
 
   // DOM refs
@@ -171,6 +179,9 @@ export function createConvertTab(opts: {
   const blankBtn = document.getElementById('conv-blank-btn') as HTMLButtonElement;
   const rescanBtn = document.getElementById('conv-rescan-btn') as HTMLButtonElement;
   const scanAllBtn = document.getElementById('conv-scan-all-btn') as HTMLButtonElement;
+  const engineMlBtn = document.getElementById('conv-engine-ml') as HTMLButtonElement;
+  const engineFastBtn = document.getElementById('conv-engine-fast') as HTMLButtonElement;
+  const fastOnlyEls = Array.from(document.querySelectorAll<HTMLElement>('#workspace-convert [data-fast-only]'));
 
   const pdfNav = document.getElementById('conv-pdf-nav')!;
   const pdfPrevBtn = document.getElementById('conv-pdf-prev') as HTMLButtonElement;
@@ -190,6 +201,8 @@ export function createConvertTab(opts: {
   const sourceCtx = sourceCanvas.getContext('2d')!;
   const sourceDropBtn = document.getElementById('conv-source-open-btn')!;
   const scanningOverlay = document.getElementById('conv-scanning')!;
+  const scanLabelEl = document.getElementById('conv-scan-label')!;
+  const scanCancelBtn = document.getElementById('conv-scan-cancel') as HTMLButtonElement;
 
   const editorEmpty = document.getElementById('conv-editor-empty')!;
   const editorWrap = document.getElementById('conv-editor-wrap')!;
@@ -487,13 +500,189 @@ export function createConvertTab(opts: {
     pdfNextBtn.disabled = pdfPageNum >= pdfPageCount;
   }
 
+  function formatMlProgress(p: Progress, prefix = ''): string {
+    const pct = p.total > 0 ? Math.round((p.done / p.total) * 100) : 0;
+    let msg: string;
+    switch (p.stage) {
+      case 'models':
+        msg = `Model ${pct}%`;
+        break;
+      case 'segment':
+        msg = `Segment ${p.done}/${p.total}`;
+        break;
+      case 'detect':
+        msg = `Detect ${p.done}/${p.total}`;
+        break;
+      case 'dewarp':
+        msg = `Dewarp ${p.done}/${p.total}`;
+        break;
+      case 'staff':
+        msg = `Staff ${p.done}/${p.total}`;
+        break;
+      case 'xml':
+        msg = 'MusicXML…';
+        break;
+      default:
+        msg = p.total > 0 ? `${p.stage} ${p.done}/${p.total}` : 'Scanning…';
+    }
+    return prefix ? `${prefix} · ${msg}` : msg;
+  }
+
+  async function ensureMlRecognizer(): Promise<Recognizer> {
+    if (mlRecognizer) return mlRecognizer;
+    scanLabelEl.textContent = 'Starting ML…';
+    mlRecognizer = await createRecognizer({
+      baseUrl: HOMR_MODEL_BASE_URL,
+      wasmPaths: ORT_WASM_PATHS,
+      prefer: 'webgpu',
+    });
+    return mlRecognizer;
+  }
+
+  function applyLoadedBridgeScore(): void {
+    if (!editableScore || !bridgeReady) return;
+    const staffCount = Math.max(1, editableScore.staves.length);
+    const idealH = staffCount === 1 ? 380 : Math.min(820, 220 + staffCount * 160);
+    if (editorConfig.height !== idealH) {
+      editorConfig.height = idealH;
+      bridge.setConfig(editorConfig);
+    }
+    const pageCount = Math.max(1, bridge.getPageCount());
+    currentPage = 0;
+    playTimeSec = 0;
+    pageLabel.textContent = `1 / ${pageCount}`;
+    pagePrevBtn.disabled = true;
+    pageNextBtn.disabled = pageCount <= 1;
+
+    editorEmpty.hidden = true;
+    editorWrap.hidden = false;
+    syncMetaInputs();
+    syncToolStates();
+    syncActionButtons();
+    renderScoreCanvas();
+    if (!xmlDrawer.hidden) {
+      xmlArea.value = bridge.exportMscx();
+    }
+  }
+
+  function loadLosslessMusicXmlIntoBridge(musicXml: string, fallbackTitle: string): { staves: number; measures: number; notes: number } {
+    const meta = bridge.loadScore(new TextEncoder().encode(musicXml));
+    const ed = bridge.getEditableScore();
+    if (!ed.title || ed.title === 'Untitled') {
+      ed.title = fallbackTitle;
+    }
+    editableScore = ed;
+    // Note: keep the lossless Score inside WASM (do NOT overwrite with loadEditableScore)
+    // so playback, .mscx, .mscz, and -> Video preserve all voices, mid-piece clefs, slurs, etc.
+    const measures = ed.staves[0]?.measures.length ?? meta.measure_count;
+    const notes = ed.staves.reduce(
+      (sum, st) => sum + st.measures.reduce((ms, m) => ms + m.events.reduce((es, e) => es + e.notes.length, 0), 0),
+      0
+    );
+    return { staves: ed.staves.length, measures, notes };
+  }
+
+  async function scanCanvasWithMl(
+    canvas: HTMLCanvasElement,
+    progressPrefix = ''
+  ): Promise<
+    | { ok: true; musicXml: string; overlays: OmrOverlayBox[]; durationMs: number; backend: string }
+    | { ok: false; skipped: boolean; cancelled: boolean; error: string }
+  > {
+    let rec: Recognizer;
+    try {
+      rec = await ensureMlRecognizer();
+    } catch (err) {
+      return {
+        ok: false,
+        skipped: false,
+        cancelled: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const ctrl = new AbortController();
+    mlAbort = ctrl;
+    scanCancelBtn.hidden = false;
+
+    const cctx = canvas.getContext('2d')!;
+    const imgData = cctx.getImageData(0, 0, canvas.width, canvas.height);
+
+    const res = await rec.recognizePage(imgData, {
+      ocr: false,
+      signal: ctrl.signal,
+      onProgress: (p) => {
+        scanLabelEl.textContent = formatMlProgress(p, progressPrefix);
+      },
+    });
+
+    if (mlAbort === ctrl) mlAbort = null;
+    scanCancelBtn.hidden = true;
+
+    if (res.ok) {
+      const crop = res.crop ?? { x0: 0, y0: 0, x1: 1, y1: 1 };
+      const boxes: OmrOverlayBox[] = (res.staves ?? []).map((s) => {
+        const mapped = staffInPage(s, crop);
+        return {
+          x: mapped.cx - mapped.w * 0.5,
+          y: mapped.cy - mapped.h * 0.5,
+          w: mapped.w,
+          h: mapped.h,
+          kind: 'staff',
+        };
+      });
+      return { ok: true, musicXml: res.musicXml, overlays: boxes, durationMs: res.durationMs, backend: res.backend };
+    }
+
+    if (res.error === 'worker_lost') {
+      void mlRecognizer?.dispose();
+      mlRecognizer = null;
+    }
+    const skipped = res.error === 'not_music' || res.error === 'tablature_only';
+    const cancelled = res.error === 'cancelled' || res.error === 'timeout';
+    return { ok: false, skipped, cancelled, error: res.error };
+  }
+
   async function scanCurrentSourceCanvas(silentIfNoScore = false): Promise<boolean> {
     if (!sourceImageCanvas) return false;
     await ensureBridge();
     scanningOverlay.hidden = false;
+    scanLabelEl.textContent = scanEngine === 'ml' ? 'Starting ML…' : 'Scanning…';
+    scanCancelBtn.hidden = true;
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
     try {
+      if (scanEngine === 'ml') {
+        const mlRes = await scanCanvasWithMl(sourceImageCanvas);
+        if (mlRes.ok) {
+          pushUndo();
+          const counts = loadLosslessMusicXmlIntoBridge(mlRes.musicXml, sourceFilename);
+          overlays = mlRes.overlays;
+          selection = null;
+          const sec = (mlRes.durationMs / 1000).toFixed(1);
+          statsEl.textContent = `ML · ${counts.staves}st · ${counts.measures}m · ${counts.notes}n · ${sec}s`;
+          renderSourcePreview();
+          applyLoadedBridgeScore();
+          return true;
+        }
+        overlays = [];
+        renderSourcePreview();
+        if (mlRes.cancelled) {
+          statsEl.textContent = 'Cancelled';
+        } else if (mlRes.skipped) {
+          if (silentIfNoScore) {
+            statsEl.textContent = 'Skipped';
+          } else {
+            statsEl.textContent = 'No score';
+            opts.showToast('No score detected on page', 3200);
+          }
+        } else {
+          statsEl.textContent = 'ML error';
+          opts.showToast(`ML failed (${mlRes.error}) — try Fast`, 4200);
+        }
+        return false;
+      }
+
       const w = sourceImageCanvas.width;
       const h = sourceImageCanvas.height;
       const tempCtx = sourceImageCanvas.getContext('2d')!;
@@ -526,6 +715,7 @@ export function createConvertTab(opts: {
       }
       return false;
     } finally {
+      scanCancelBtn.hidden = true;
       scanningOverlay.hidden = true;
     }
   }
@@ -535,7 +725,7 @@ export function createConvertTab(opts: {
     pdfPageNum = Math.max(1, Math.min(pdfPageCount, num));
     updatePdfNavControls();
 
-    sourceImageCanvas = await renderPdfCanvasForPage(pdfPageNum, 1600);
+    sourceImageCanvas = await renderPdfCanvasForPage(pdfPageNum, scanEngine === 'ml' ? 2000 : 1600);
     renderSourcePreview();
     const ok = await scanCurrentSourceCanvas(true);
     if (ok) {
@@ -549,19 +739,63 @@ export function createConvertTab(opts: {
     if (!pdfDoc || pdfPageCount <= 1) return;
     await ensureBridge();
     scanningOverlay.hidden = false;
+    scanLabelEl.textContent = 'Scanning…';
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     try {
       let merged: EditableScore | null = null;
+      let firstLosslessXml: string | null = null;
       let totalNotes = 0;
       let totalMeasures = 0;
       let scorePages = 0;
       let firstScorePage = 0;
       let firstScoreCanvas: HTMLCanvasElement | null = null;
       let firstScoreOverlays: OmrOverlayBox[] = [];
+      let aborted = false;
       skippedPdfPages.clear();
 
       for (let p = 1; p <= pdfPageCount; p++) {
-        const c = await renderPdfCanvasForPage(p, 1500);
+        const targetW = scanEngine === 'ml' ? 1900 : 1500;
+        const c = await renderPdfCanvasForPage(p, targetW);
+        scanLabelEl.textContent = `p.${p}/${pdfPageCount}`;
+
+        if (scanEngine === 'ml') {
+          const mlRes = await scanCanvasWithMl(c, `p.${p}/${pdfPageCount}`);
+          if (!mlRes.ok) {
+            if (mlRes.cancelled) {
+              aborted = true;
+              break;
+            }
+            if (mlRes.skipped) {
+              skippedPdfPages.add(p);
+              continue;
+            }
+            throw new Error(`ML failed (${mlRes.error}) — try Fast`);
+          }
+          bridge.loadScore(new TextEncoder().encode(mlRes.musicXml));
+          const ed = bridge.getEditableScore();
+          const mCount = ed.staves[0]?.measures.length ?? 0;
+          const nCount = ed.staves.reduce(
+            (sum, st) => sum + st.measures.reduce((ms, m) => ms + m.events.reduce((es, e) => es + e.notes.length, 0), 0),
+            0
+          );
+          scorePages += 1;
+          totalMeasures += mCount;
+          totalNotes += nCount;
+          if (!merged) {
+            merged = ed;
+            merged.title = sourceFilename;
+            firstLosslessXml = mlRes.musicXml;
+            firstScorePage = p;
+            firstScoreCanvas = c;
+            firstScoreOverlays = mlRes.overlays;
+          } else {
+            for (let si = 0; si < Math.min(merged.staves.length, ed.staves.length); si++) {
+              merged.staves[si].measures.push(...ed.staves[si].measures);
+            }
+          }
+          continue;
+        }
+
         const cctx = c.getContext('2d')!;
         const imgData = cctx.getImageData(0, 0, c.width, c.height);
         try {
@@ -588,6 +822,11 @@ export function createConvertTab(opts: {
           skippedPdfPages.add(p);
         }
       }
+
+      if (aborted) {
+        statsEl.textContent = 'Cancelled';
+        return;
+      }
       if (!merged) {
         statsEl.textContent = 'No score';
         overlays = [];
@@ -595,7 +834,6 @@ export function createConvertTab(opts: {
         throw new Error('No score detected across PDF pages');
       }
       pushUndo();
-      editableScore = merged;
       currentPage = 0;
       selection = null;
       if (skippedPdfPages.has(pdfPageNum) && firstScoreCanvas) {
@@ -606,13 +844,22 @@ export function createConvertTab(opts: {
         renderSourcePreview();
       }
       const skipCount = skippedPdfPages.size;
+      const prefix = scanEngine === 'ml' ? 'ML · ' : '';
       statsEl.textContent = skipCount > 0
-        ? `${scorePages}/${pdfPageCount}p · ${skipCount} skip · ${totalMeasures}m · ${totalNotes}n`
-        : `${pdfPageCount}p · ${totalMeasures}m · ${totalNotes}n`;
-      applyScoreToEngine(false);
+        ? `${prefix}${scorePages}/${pdfPageCount}p · ${skipCount} skip · ${totalMeasures}m · ${totalNotes}n`
+        : `${prefix}${pdfPageCount}p · ${totalMeasures}m · ${totalNotes}n`;
+
+      if (scorePages === 1 && firstLosslessXml) {
+        loadLosslessMusicXmlIntoBridge(firstLosslessXml, sourceFilename);
+        applyLoadedBridgeScore();
+      } else {
+        editableScore = merged;
+        applyScoreToEngine(false);
+      }
     } catch (err) {
       opts.showToast(err instanceof Error ? err.message : String(err), 3800);
     } finally {
+      scanCancelBtn.hidden = true;
       scanningOverlay.hidden = true;
     }
   }
@@ -635,9 +882,10 @@ export function createConvertTab(opts: {
 
         // Automatically skip leading cover/TOC/non-score pages until the first score page
         let found = false;
+        let wasCancelled = false;
         let firstCanvas: HTMLCanvasElement | null = null;
         for (let p = 1; p <= pdfPageCount; p++) {
-          const c = await renderPdfCanvasForPage(p, 1600);
+          const c = await renderPdfCanvasForPage(p, scanEngine === 'ml' ? 2000 : 1600);
           if (!firstCanvas) firstCanvas = c;
           pdfPageNum = p;
           sourceImageCanvas = c;
@@ -651,9 +899,13 @@ export function createConvertTab(opts: {
             }
             break;
           }
+          if (statsEl.textContent === 'Cancelled' || statsEl.textContent === 'ML error') {
+            wasCancelled = true;
+            break;
+          }
           skippedPdfPages.add(p);
         }
-        if (!found) {
+        if (!found && !wasCancelled) {
           pdfPageNum = 1;
           sourceImageCanvas = firstCanvas;
           overlays = [];
@@ -916,7 +1168,26 @@ export function createConvertTab(opts: {
     applyScoreToEngine(false);
   });
 
-  rescanBtn.addEventListener('click', () => void scanCurrentSourceCanvas());
+  function setScanEngine(next: 'ml' | 'fast'): void {
+    scanEngine = next;
+    const isMl = next === 'ml';
+    engineMlBtn.classList.toggle('active', isMl);
+    engineMlBtn.setAttribute('aria-checked', String(isMl));
+    engineFastBtn.classList.toggle('active', !isMl);
+    engineFastBtn.setAttribute('aria-checked', String(!isMl));
+    for (const el of fastOnlyEls) {
+      el.hidden = isMl;
+    }
+  }
+  setScanEngine('ml');
+
+  engineMlBtn.addEventListener('click', () => setScanEngine('ml'));
+  engineFastBtn.addEventListener('click', () => setScanEngine('fast'));
+  scanCancelBtn.addEventListener('click', () => {
+    mlAbort?.abort();
+  });
+
+  rescanBtn.addEventListener('click', () => void scanCurrentSourceCanvas(false));
   scanAllBtn.addEventListener('click', () => void scanAllPdfPages());
 
   pdfPrevBtn.addEventListener('click', () => void renderPdfPage(pdfPageNum - 1));

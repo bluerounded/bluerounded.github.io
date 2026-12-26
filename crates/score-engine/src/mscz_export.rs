@@ -199,13 +199,22 @@ pub fn score_to_editable(score: &Score) -> EditableScore {
                 .measures
                 .iter()
                 .map(|m| {
-                    // Keep primary voice (voice 0) sorted chronologically for crisp linear editing
+                    // Keep each measure's primary (lowest) present voice so grand-staff LH staves
+                    // that use MusicXML voice 2 (index 1, e.g. from homr-web) are not dropped.
+                    let primary_voice = m
+                        .events
+                        .iter()
+                        .map(|e| match e {
+                            StaffEvent::Chord { voice, .. } | StaffEvent::Rest { voice, .. } => *voice,
+                        })
+                        .min()
+                        .unwrap_or(0);
                     let mut evs: Vec<&StaffEvent> = m
                         .events
                         .iter()
                         .filter(|e| match e {
-                            StaffEvent::Chord { voice, is_grace, .. } => *voice == 0 && !*is_grace,
-                            StaffEvent::Rest { voice, .. } => *voice == 0,
+                            StaffEvent::Chord { voice, is_grace, .. } => *voice == primary_voice && !*is_grace,
+                            StaffEvent::Rest { voice, .. } => *voice == primary_voice,
                         })
                         .collect();
                     evs.sort_by_key(|e| match e {

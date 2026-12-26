@@ -1,0 +1,25 @@
+Third-Party Notices and Licenses
+================================
+
+The Convert tab's optional ML optical music recognition engine uses:
+
+- homr-web (https://github.com/jymen/homr-web)
+  Licensed under the GNU Affero General Public License version 3 (AGPL-3.0-only).
+
+- homr (https://github.com/liebharc/homr)
+  "Homer's Optical Music Recognition" by Christian Liebhardt and contributors.
+  Licensed under AGPL-3.0.
+
+- homr model weights (served from https://huggingface.co/lemonC-C/chandi-omr-models)
+  homr model weights by the homr contributors, https://github.com/liebharc/homr,
+  licensed under Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0).
+  Builds on:
+    - oemer (https://github.com/BreezeWhite/oemer), MIT License
+    - Polyphonic-TrOMR (https://github.com/NetEase/Polyphonic-TrOMR), Apache License 2.0
+
+- onnxruntime-web (https://github.com/microsoft/onnxruntime), MIT License
+- @techstark/opencv-js (OpenCV), Apache License 2.0
+- delaunator, ISC License
+- pdfjs-dist (https://github.com/mozilla/pdf.js), Apache License 2.0
+- Leland SMuFL music engraving font (MuseScore), SIL Open Font License 1.1
+- rustysynth, MIT License

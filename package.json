@@ -11,6 +11,7 @@
     "samples": "node scripts/generate-samples.mjs"
   },
   "dependencies": {
+    "homr-web": "^0.6.3",
     "mp4-muxer": "^5.2.2",
     "pdfjs-dist": "^6.5.438",
     "webm-muxer": "^5.1.4"
