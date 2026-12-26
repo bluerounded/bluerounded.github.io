@@ -366,13 +366,13 @@ impl ScoreRenderer {
                         }
                     }
                     for &(ctick, new_clef) in &measure.clef_changes {
-                        let cx = (layout.note_x_clamped(m_idx, ctick) - sp * 1.4).max(screen_x + sp * 0.8);
+                        let cx = (layout.note_x_in_measure(m_idx, ctick, measure.start_tick, measure.duration_ticks) - sp * 1.4).max(screen_x + sp * 0.8);
                         draw_clef(&mut self.pixmap, &mut self.glyphs, new_clef, cx, sl.top_y, sp * 0.82, theme.ink);
                         active_clef = new_clef;
                     }
                     if config.show_dynamics {
                         for &(dtick, ref label, _) in &measure.dynamics {
-                            let dx = layout.note_x_clamped(m_idx, dtick);
+                            let dx = layout.note_x_in_measure(m_idx, dtick, measure.start_tick, measure.duration_ticks);
                             draw_dynamic(&mut self.pixmap, &mut self.glyphs, label, dx, sl.top_y + sp * 5.75, sp, theme.ink);
                         }
                     }
@@ -392,7 +392,7 @@ impl ScoreRenderer {
                                 let rx = if *is_measure_rest {
                                     screen_x + mw * 0.5
                                 } else {
-                                    layout.note_x_clamped(m_idx, *tick)
+                                    layout.note_x_in_measure(m_idx, *tick, measure.start_tick, measure.duration_ticks)
                                 };
                                 draw_rest(&mut self.pixmap, &mut self.glyphs, *duration_type, rx, sl.top_y, sp, theme.muted_ink);
                                 if *dots > 0 && !*is_measure_rest {
@@ -410,7 +410,7 @@ impl ScoreRenderer {
                                 is_grace,
                                 ..
                             } => {
-                                let ex = layout.note_x_clamped(m_idx, *tick);
+                                let ex = layout.note_x_in_measure(m_idx, *tick, measure.start_tick, measure.duration_ticks);
                                 let g_scale = if *is_grace { 0.72 } else { 1.0 };
                                 let n_sp = sp * g_scale;
                                 let ys: Vec<f32> = notes
@@ -607,7 +607,7 @@ impl ScoreRenderer {
                             }
                             let g_scale = if *is_grace { 0.72 } else { 1.0 };
                             let n_sp = sp * g_scale;
-                            let ex = layout.note_x_clamped(m_idx, *tick);
+                            let ex = layout.note_x_in_measure(m_idx, *tick, measure.start_tick, measure.duration_ticks);
                             let avg_diatonic = notes.iter().map(|n| n.diatonic_pos).sum::<i32>() as f32 / notes.len() as f32;
                             let stem_up = match *stem_dir {
                                 1 => true,
@@ -851,7 +851,7 @@ impl ScoreRenderer {
 
                 // Mid-measure clef changes
                 for &(ctick, new_clef) in &measure.clef_changes {
-                    let cx = layout.x_for_tick(ctick) - camera_x - sp * 1.6;
+                    let cx = layout.x_in_measure(m_idx, ctick, measure.start_tick, measure.duration_ticks) - camera_x - sp * 1.6;
                     draw_clef(&mut self.pixmap, &mut self.glyphs, new_clef, cx, sl.top_y, sp * 0.82, theme.ink);
                     active_clef = new_clef;
                 }
@@ -859,7 +859,7 @@ impl ScoreRenderer {
                 // Dynamics below staff
                 if config.show_dynamics {
                     for &(dtick, ref label, _) in &measure.dynamics {
-                        let dx = layout.x_for_tick(dtick) - camera_x;
+                        let dx = layout.x_in_measure(m_idx, dtick, measure.start_tick, measure.duration_ticks) - camera_x;
                         draw_dynamic(&mut self.pixmap, &mut self.glyphs, label, dx, sl.top_y + sp * 5.75, sp, theme.ink);
                     }
                 }
@@ -881,7 +881,7 @@ impl ScoreRenderer {
                             let rx = if *is_measure_rest {
                                 screen_x + mw * 0.5
                             } else {
-                                layout.x_for_tick(*tick) - camera_x
+                                layout.x_in_measure(m_idx, *tick, measure.start_tick, measure.duration_ticks) - camera_x
                             };
                             let _ = duration_ticks;
                             let r_color = theme.muted_ink;
@@ -902,7 +902,7 @@ impl ScoreRenderer {
                             is_grace,
                             ..
                         } => {
-                            let ex = layout.x_for_tick(*tick) - camera_x;
+                            let ex = layout.x_in_measure(m_idx, *tick, measure.start_tick, measure.duration_ticks) - camera_x;
                             let g_scale = if *is_grace { 0.72 } else { 1.0 };
                             let n_sp = sp * g_scale;
 

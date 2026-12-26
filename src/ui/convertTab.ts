@@ -660,7 +660,9 @@ export function createConvertTab(opts: {
           overlays = mlRes.overlays;
           selection = null;
           const sec = (mlRes.durationMs / 1000).toFixed(1);
-          statsEl.textContent = `ML · ${counts.staves}st · ${counts.measures}m · ${counts.notes}n · ${sec}s`;
+          const threads = mlRecognizer?.numThreads ?? 1;
+          const backendTag = mlRes.backend === 'webgpu' ? 'webgpu' : `${mlRes.backend} ${threads}t`;
+          statsEl.textContent = `ML (${backendTag}) · ${counts.staves}st · ${counts.measures}m · ${counts.notes}n · ${sec}s`;
           renderSourcePreview();
           applyLoadedBridgeScore();
           return true;

@@ -357,6 +357,29 @@ pub fn editable_to_score(ed: &EditableScore) -> Score {
         .unwrap_or(1)
         .max(1);
 
+    // Synchronize measure lengths across all staves so an overflowing measure in one staff
+    // never shifts subsequent measures' start_tick in another staff.
+    let measure_durs: Vec<u32> = (0..max_measures)
+        .map(|m_idx| {
+            let mut max_dur = expected_m_ticks;
+            for es in &ed.staves {
+                if let Some(em) = es.measures.get(m_idx) {
+                    let mut cur = 0u32;
+                    for ev in &em.events {
+                        let d = if ev.is_rest && ev.is_measure_rest {
+                            expected_m_ticks
+                        } else {
+                            dur_ticks_simple(DIVISION, ev.duration_type, ev.dots)
+                        };
+                        cur = cur.saturating_add(d);
+                    }
+                    max_dur = max_dur.max(cur);
+                }
+            }
+            max_dur.max(1)
+        })
+        .collect();
+
     for (s_idx, es) in ed.staves.iter().enumerate() {
         let p_idx = es.part_index.min(parts.len() - 1);
         parts[p_idx].staff_indices.push(s_idx);
@@ -482,10 +505,9 @@ pub fn editable_to_score(ed: &EditableScore) -> Score {
                     voice: 0,
                     is_measure_rest: true,
                 });
-                cursor = expected_m_ticks;
             }
 
-            let m_dur = cursor.max(expected_m_ticks);
+            let m_dur = measure_durs[m_idx];
             measures.push(Measure {
                 index: m_idx,
                 start_tick: m_start,

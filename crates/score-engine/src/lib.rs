@@ -375,7 +375,7 @@ impl ScoreEngine {
                             let x = if *is_measure_rest {
                                 layout.measure_x[m_idx] + layout.measure_w[m_idx] * 0.5
                             } else {
-                                layout.note_x_clamped(m_idx, *tick)
+                                layout.note_x_in_measure(m_idx, *tick, measure.start_tick, measure.duration_ticks)
                             };
                             events_json.push(serde_json::json!({
                                 "staff_index": sl.staff_index,
@@ -389,7 +389,7 @@ impl ScoreEngine {
                             }));
                         }
                         StaffEvent::Chord { tick, notes, .. } => {
-                            let x = layout.note_x_clamped(m_idx, *tick);
+                            let x = layout.note_x_in_measure(m_idx, *tick, measure.start_tick, measure.duration_ticks);
                             for (n_i, n) in notes.iter().enumerate() {
                                 let y = sl.top_y + sp * 2.0 - (n.diatonic_pos - mid_d) as f32 * (sp * 0.5);
                                 events_json.push(serde_json::json!({
@@ -1569,5 +1569,151 @@ mod tests {
             fill_rect(&mut empty_lines, 80, y, 920, y + 2);
         }
         assert!(recognize_rgba(&empty_lines, w as u32, h as u32, &opts).is_err(), "empty staff/ruled page should be ignored");
+    }
+
+    #[test]
+    fn test_single_note_measure_placed_at_start_even_with_staff_drift() {
+        use crate::model::{BarlineType, ClefType, DisplayMode, DurationType, Measure, NoteArticulation, NoteEvent, Part, RenderConfig, Score, Staff, StaffEvent};
+        use crate::mscz_export::{EditableEvent, EditableMeasure, EditableNote, EditablePart, EditableScore, EditableStaff};
+
+        // Case 1: editable_to_score aligns staff durations so measure 1's single note in staff 1
+        // starts at beat 1 even when measure 0 in staff 1 overflowed (5 quarters in 4/4).
+        let q = |p: u8| EditableEvent {
+            is_rest: false,
+            duration_type: DurationType::Quarter,
+            dots: 0,
+            is_measure_rest: false,
+            notes: vec![EditableNote { midi_pitch: p, explicit_accidental: None, tie_start: false, tie_stop: false }],
+        };
+        let w = |p: u8| EditableEvent {
+            is_rest: false,
+            duration_type: DurationType::Whole,
+            dots: 0,
+            is_measure_rest: false,
+            notes: vec![EditableNote { midi_pitch: p, explicit_accidental: None, tie_start: false, tie_stop: false }],
+        };
+        let ed = EditableScore {
+            title: "Drift".to_string(),
+            subtitle: String::new(),
+            composer: String::new(),
+            bpm: 100.0,
+            key_sig: 0,
+            time_sig_num: 4,
+            time_sig_den: 4,
+            parts: vec![EditablePart {
+                name: "Piano".to_string(),
+                short_name: "Pno.".to_string(),
+                gm_program: 0,
+                is_percussion: false,
+            }],
+            staves: vec![
+                EditableStaff {
+                    part_index: 0,
+                    clef: ClefType::Treble,
+                    measures: vec![
+                        EditableMeasure { events: vec![q(60), q(62), q(64), q(65)] },
+                        EditableMeasure { events: vec![q(67)] },
+                        EditableMeasure { events: vec![w(72)] },
+                    ],
+                },
+                EditableStaff {
+                    part_index: 0,
+                    clef: ClefType::Bass,
+                    measures: vec![
+                        EditableMeasure { events: vec![q(48), q(48), q(48), q(48), q(48)] },
+                        EditableMeasure { events: vec![w(43)] },
+                        EditableMeasure { events: vec![w(48)] },
+                    ],
+                },
+            ],
+        };
+        let aligned = editable_to_score(&ed);
+        assert_eq!(aligned.staves[0].measures[1].start_tick, aligned.staves[1].measures[1].start_tick);
+        assert_eq!(aligned.staves[0].measures[2].start_tick, aligned.staves[1].measures[2].start_tick);
+
+        // Case 2: even for an already-misaligned Score (simulating drifted .mscx / MusicXML),
+        // note_x_in_measure places every measure's single note cleanly at measure_beat1_x[m_idx].
+        let make_note = |p: u8| NoteEvent {
+            midi_pitch: p,
+            tpc: 14,
+            diatonic_pos: 28,
+            accidental_from_tpc: 0,
+            explicit_accidental: None,
+            tie_start: false,
+            tie_stop: false,
+            velocity: 80,
+            is_percussion_cross: false,
+            articulation: NoteArticulation::default(),
+        };
+        let make_meas = |idx: usize, start: u32, dur: u32, p: u8| Measure {
+            index: idx,
+            start_tick: start,
+            duration_ticks: dur,
+            time_sig: if idx == 0 { Some((4, 4)) } else { None },
+            key_sig: if idx == 0 { Some(0) } else { None },
+            clef_changes: Vec::new(),
+            events: vec![StaffEvent::Chord {
+                tick: start,
+                duration_ticks: dur,
+                duration_type: DurationType::Quarter,
+                dots: 0,
+                voice: 0,
+                is_grace: false,
+                notes: vec![make_note(p)],
+                stem_dir: 0,
+            }],
+            dynamics: Vec::new(),
+            has_start_repeat: false,
+            has_end_repeat: false,
+            barline_type: BarlineType::Normal,
+        };
+        let drifted_score = Score {
+            title: "Drifted".to_string(),
+            subtitle: String::new(),
+            composer: String::new(),
+            division: 480,
+            parts: vec![Part {
+                index: 0,
+                name: "Piano".to_string(),
+                short_name: "Pno.".to_string(),
+                staff_indices: vec![0, 1],
+                gm_program: 0,
+                bank_msb: 0,
+                bank_lsb: 0,
+                volume: 0.8,
+                pan: 0.5,
+                is_percussion: false,
+                visible: true,
+                muted: false,
+            }],
+            staves: vec![
+                Staff { id: 1, part_index: 0, initial_clef: ClefType::Treble, measures: vec![make_meas(0, 0, 1920, 60), make_meas(1, 1920, 1920, 64)] },
+                // Staff 1 intentionally drifted forward by a full measure (start_tick = 3840 instead of 1920)
+                Staff { id: 2, part_index: 0, initial_clef: ClefType::Bass, measures: vec![make_meas(0, 0, 3840, 48), make_meas(1, 3840, 1920, 43)] },
+            ],
+            tempo_events: vec![model::TempoEvent { tick: 0, bpm: 120.0 }],
+            total_ticks: 5760,
+            total_seconds: 6.0,
+            sound_notes: Vec::new(),
+            ties: Vec::new(),
+            hairpins: Vec::new(),
+            dynamic_points: Vec::new(),
+            pedal_spans: Vec::new(),
+        };
+
+        for mode in [DisplayMode::Page, DisplayMode::Scroll] {
+            let mut cfg = RenderConfig::default();
+            cfg.display_mode = mode;
+            cfg.measures_per_screen = 2;
+            let layout = ScoreLayout::build(&drifted_score, &cfg);
+            let m1 = &drifted_score.staves[1].measures[1];
+            let StaffEvent::Chord { tick, .. } = &m1.events[0] else { panic!("expected chord") };
+            let nx = layout.note_x_in_measure(1, *tick, m1.start_tick, m1.duration_ticks);
+            assert!(
+                (nx - layout.measure_beat1_x[1]).abs() < 0.01,
+                "mode={mode:?}: expected single note at beat 1 ({}), got {nx}",
+                layout.measure_beat1_x[1]
+            );
+        }
     }
 }

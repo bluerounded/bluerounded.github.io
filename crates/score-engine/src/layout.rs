@@ -177,7 +177,13 @@ impl ScoreLayout {
                 .find_map(|s| s.measures.get(m_idx))
                 .expect("measure index exists");
             let start_tick = ref_measure.start_tick;
-            let dur_ticks = ref_measure.duration_ticks.max(1);
+            let dur_ticks = score
+                .staves
+                .iter()
+                .filter_map(|s| s.measures.get(m_idx).map(|m| m.duration_ticks))
+                .max()
+                .unwrap_or(ref_measure.duration_ticks)
+                .max(1);
             let quarters = dur_ticks as f32 / score.division.max(1) as f32;
 
             let mut max_events = 0usize;
@@ -367,6 +373,43 @@ impl ScoreLayout {
     /// so narrow measures (e.g. 10-12 measures/screen on mobile) never overflow barlines.
     pub fn note_x_clamped(&self, m_idx: usize, tick: u32) -> f32 {
         let raw_x = self.x_for_tick(tick);
+        if self.display_mode == DisplayMode::Page {
+            if let (Some(&mx), Some(&mw)) = (self.measure_x.get(m_idx), self.measure_w.get(m_idx)) {
+                let left_guard = (self.staff_space * 0.45).min(mw * 0.14);
+                let right_guard = (self.staff_space * 0.55).min(mw * 0.16);
+                return raw_x.clamp(mx + left_guard, (mx + mw - right_guard).max(mx + left_guard));
+            }
+        }
+        raw_x
+    }
+
+    /// X coordinate inside measure `m_idx` computed from the event's measure-local tick offset
+    /// (`event_tick - measure_start`), so cross-staff duration drift never pushes notes to the end
+    /// of their measure.
+    pub fn x_in_measure(&self, m_idx: usize, event_tick: u32, measure_start: u32, measure_dur: u32) -> f32 {
+        let Some(&x0) = self.measure_beat1_x.get(m_idx) else {
+            return self.x_for_tick(event_tick);
+        };
+        let eff_dur = measure_dur
+            .max(self.measure_duration_tick.get(m_idx).copied().unwrap_or(1))
+            .max(1);
+        let rel = event_tick.saturating_sub(measure_start) as f32;
+        let local_frac = (rel / eff_dur as f32).clamp(0.0, 1.0);
+        let same_page_next = m_idx + 1 < self.measure_beat1_x.len()
+            && (self.display_mode == DisplayMode::Scroll
+                || self.measure_page[m_idx + 1] == self.measure_page[m_idx]);
+        let x1 = if same_page_next {
+            self.measure_beat1_x[m_idx + 1]
+        } else {
+            let guard = (self.staff_space * 0.55).min(self.measure_w[m_idx] * 0.12);
+            self.measure_x[m_idx] + self.measure_w[m_idx] - guard
+        };
+        x0 + local_frac * (x1 - x0)
+    }
+
+    /// Measure-local notehead X position clamped cleanly inside its measure box in Page mode.
+    pub fn note_x_in_measure(&self, m_idx: usize, event_tick: u32, measure_start: u32, measure_dur: u32) -> f32 {
+        let raw_x = self.x_in_measure(m_idx, event_tick, measure_start, measure_dur);
         if self.display_mode == DisplayMode::Page {
             if let (Some(&mx), Some(&mw)) = (self.measure_x.get(m_idx), self.measure_w.get(m_idx)) {
                 let left_guard = (self.staff_space * 0.45).min(mw * 0.14);
