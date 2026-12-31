@@ -233,7 +233,19 @@ export function createMixTab(opts: {
     presetSelect.appendChild(o);
   }
 
-  function ensureAudioContext(): AudioContext {
+  function enableMediaAudioSession(): void {
+    try {
+      const nav = navigator as Navigator & { audioSession?: { type: string } };
+      if (nav.audioSession && nav.audioSession.type !== 'playback') {
+        nav.audioSession.type = 'playback';
+      }
+    } catch {
+      // ignore on browsers without AudioSession API
+    }
+  }
+
+  async function ensureAudioContext(): Promise<AudioContext> {
+    enableMediaAudioSession();
     if (!audioCtx || audioCtx.state === 'closed') {
       audioCtx = new AudioContext();
       graph = createMixerGraph(audioCtx, state, true);
@@ -242,8 +254,12 @@ export function createMixTab(opts: {
       meterBufL = new Float32Array(new ArrayBuffer(graph.analyserL.fftSize * 4));
       meterBufR = new Float32Array(new ArrayBuffer(graph.analyserR.fftSize * 4));
     }
-    if (audioCtx.state === 'suspended') {
-      void audioCtx.resume();
+    if (audioCtx.state !== 'running') {
+      try {
+        await audioCtx.resume();
+      } catch {
+        // user gesture retry handled on next play click
+      }
     }
     return audioCtx;
   }
@@ -386,12 +402,15 @@ export function createMixTab(opts: {
     }
   }
 
-  function startPlaybackAt(offsetSec: number): void {
+  let playRequestSeq = 0;
+
+  async function startPlaybackAt(offsetSec: number): Promise<void> {
     if (!videoInfo) return;
+    const reqId = ++playRequestSeq;
     const dur = totalDuration();
     const startSec = Math.max(0, Math.min(dur, offsetSec >= dur - 0.03 ? 0 : offsetSec));
-    const ctx = ensureAudioContext();
-    if (!graph) return;
+    const ctx = await ensureAudioContext();
+    if (reqId !== playRequestSeq || !graph || !videoInfo) return;
 
     stopLiveSources();
     applyMixerState(graph, ctx, state, true);
@@ -399,8 +418,10 @@ export function createMixTab(opts: {
 
     const now = ctx.currentTime;
     const anySolo = layers.some((l) => l.solo);
+    const useNativeVideoAudio = !videoInfo.hasOriginalAudio && videoInfo.audioTracks.length > 0;
 
     for (const layer of layers) {
+      if (layer.isVideoTrack && useNativeVideoAudio) continue;
       const src = ctx.createBufferSource();
       src.buffer = layer.buffer;
 
@@ -433,7 +454,12 @@ export function createMixTab(opts: {
     isPlaying = true;
     syncPlayIcons();
 
-    videoEl.muted = true;
+    const mainLayer = layers.find((l) => l.isVideoTrack);
+    const nativeAudible = useNativeVideoAudio && mainLayer ? (anySolo ? mainLayer.solo : !mainLayer.muted) : false;
+    videoEl.muted = !nativeAudible;
+    if (nativeAudible && mainLayer) {
+      videoEl.volume = Math.max(0, Math.min(1, dbToLinear(mainLayer.gainDb + state.masterGainDb)));
+    }
     videoEl.currentTime = startSec;
     void videoEl.play().catch(() => {
       // Some unsupported codecs (e.g. HEVC on Linux) can't play in <video>, audio mixing still works!
@@ -443,6 +469,7 @@ export function createMixTab(opts: {
   }
 
   function pausePlayback(): void {
+    playRequestSeq += 1;
     if (isPlaying && audioCtx) {
       currentTimeSec = Math.min(totalDuration(), playStartOffsetSec + (audioCtx.currentTime - playStartCtxTime));
     }
@@ -465,6 +492,14 @@ export function createMixTab(opts: {
       const audible = anySolo ? layer.solo : !layer.muted;
       ref.gain.gain.setTargetAtTime(audible ? dbToLinear(layer.gainDb) : 0, audioCtx.currentTime, 0.01);
       ref.pan.pan.setTargetAtTime(Math.max(-1, Math.min(1, layer.pan)), audioCtx.currentTime, 0.01);
+    }
+    if (videoInfo && !videoInfo.hasOriginalAudio && videoInfo.audioTracks.length > 0) {
+      const mainLayer = layers.find((l) => l.isVideoTrack);
+      const nativeAudible = mainLayer ? (anySolo ? mainLayer.solo : !mainLayer.muted) : false;
+      videoEl.muted = !nativeAudible;
+      if (nativeAudible && mainLayer) {
+        videoEl.volume = Math.max(0, Math.min(1, dbToLinear(mainLayer.gainDb + state.masterGainDb)));
+      }
     }
   }
 

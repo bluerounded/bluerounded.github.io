@@ -366,8 +366,8 @@ export function applyMixerState(
   setParam(nodes.msSideGainL.gain, w, ctx, immediate);
   setParam(nodes.msSideGainR.gain, -w, ctx, immediate);
 
-  // Cleanup filters (bypass smoothly when at extreme ends)
-  setParam(nodes.hpf.frequency, state.hpfFreq <= 21 ? 1 : state.hpfFreq, ctx, immediate);
+  // Cleanup filters (bypass smoothly when at extreme ends; keep >= 10 Hz for WebKit safety)
+  setParam(nodes.hpf.frequency, state.hpfFreq <= 21 ? 10 : state.hpfFreq, ctx, immediate);
   setParam(nodes.lpf.frequency, state.lpfFreq >= 19900 ? ctx.sampleRate * 0.49 : state.lpfFreq, ctx, immediate);
 
   // 5-band EQ
@@ -392,9 +392,9 @@ export function applyMixerState(
     setParam(nodes.compMakeup.gain, 1, ctx, immediate);
   }
 
-  // Reverb
+  // Reverb (lazy IR build so disabled reverb costs zero FFT convolution CPU)
   const irKey = `${state.reverbPreset}:${state.reverbDecaySec.toFixed(2)}:${Math.round(state.reverbPreDelayMs)}`;
-  if ((state.reverbEnabled || nodes.lastIrKey === '') && irKey !== nodes.lastIrKey) {
+  if (state.reverbEnabled && irKey !== nodes.lastIrKey) {
     nodes.reverbNode.buffer = buildReverbImpulseResponse(
       ctx,
       state.reverbPreset,

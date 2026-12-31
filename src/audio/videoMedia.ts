@@ -18,7 +18,7 @@ import {
   type VideoCodec,
 } from 'mediabunny';
 
-import { encodeWav16Bit } from './mixerTypes';
+import { encodeWav16Bit, findBufferPeak } from './mixerTypes';
 
 export type MixExportFormat = 'mov' | 'mp4' | 'webm' | 'wav';
 export type MixAudioCodecPref = 'auto' | 'pcm-s16' | 'pcm-s24' | 'aac' | 'opus';
@@ -172,6 +172,16 @@ export async function importVideoFile(
       const targetTrack = rawAudioTracks[selectedIdx];
       try {
         audioBuffer = await decodeTrackWithMediabunny(targetTrack, durationSec, onProgress);
+        if (findBufferPeak(audioBuffer) < 1e-5) {
+          try {
+            const fb = await decodeFallbackWithWebAudio(file);
+            if (findBufferPeak(fb) >= 1e-5) {
+              audioBuffer = fb;
+            }
+          } catch {
+            // keep original decoded buffer
+          }
+        }
         hasOriginalAudio = true;
       } catch (err) {
         onProgress?.(50, 'Trying fallback decoder…');
@@ -179,7 +189,7 @@ export async function importVideoFile(
           audioBuffer = await decodeFallbackWithWebAudio(file);
           hasOriginalAudio = true;
         } catch (fallbackErr) {
-          audioDecodeWarning = `Audio codec (${targetTrack.codec ?? 'unknown'}) unsupported in browser`;
+          audioDecodeWarning = `Audio codec (${targetTrack.codec ?? 'unknown'}) unsupported — playing video audio directly`;
           console.warn('Audio decode failed:', err, fallbackErr);
           const sr = targetTrack.sampleRate || 48000;
           audioBuffer = new AudioBuffer({
