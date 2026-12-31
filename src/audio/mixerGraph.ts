@@ -239,28 +239,28 @@ export function createMixerGraph(ctx: BaseAudioContext, initial: MixerState, inc
 
   // Meters & audio diagrams (Pre = raw input before FX, Post = processed output)
   const analyserPreFFT = ctx.createAnalyser();
-  analyserPreFFT.fftSize = 2048;
+  analyserPreFFT.fftSize = 1024;
   analyserPreFFT.smoothingTimeConstant = 0.78;
   analyserPreFFT.minDecibels = -90;
   analyserPreFFT.maxDecibels = -6;
 
   const analyserFFT = ctx.createAnalyser();
-  analyserFFT.fftSize = 2048;
+  analyserFFT.fftSize = 1024;
   analyserFFT.smoothingTimeConstant = 0.78;
   analyserFFT.minDecibels = -90;
   analyserFFT.maxDecibels = -6;
 
   const analyserPreTime = ctx.createAnalyser();
-  analyserPreTime.fftSize = 512;
+  analyserPreTime.fftSize = 256;
 
   const analyserPostTime = ctx.createAnalyser();
-  analyserPostTime.fftSize = 512;
+  analyserPostTime.fftSize = 256;
 
   const meterSplit = ctx.createChannelSplitter(2);
   const analyserL = ctx.createAnalyser();
-  analyserL.fftSize = 512;
+  analyserL.fftSize = 256;
   const analyserR = ctx.createAnalyser();
-  analyserR.fftSize = 512;
+  analyserR.fftSize = 256;
 
   // Wire chain
   input.connect(inputGain);

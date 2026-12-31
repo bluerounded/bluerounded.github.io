@@ -104,6 +104,10 @@ export function createMixTab(opts: {
   let mediaElGain: GainNode | null = null;
   let mediaElPan: StereoPannerNode | null = null;
   let usingDirectVideoAudio = false;
+  let useMediaElClock = false;
+  let isRestartingLoop = false;
+  let lastTimecodeText = '';
+  let lastDiagramMs = 0;
   let activeSources: ActiveSourceRef[] = [];
   let isPlaying = false;
   let playStartCtxTime = 0;
@@ -123,6 +127,17 @@ export function createMixTab(opts: {
   let hoveredEqIdx: number | null = null;
   let scrubbingWave = false;
   let exportAbort: AbortController | null = null;
+
+  // Offscreen static caches & precomputed FFT bin LUT (zero reflow/trig per rAF frame)
+  const canvasSizeCache = new WeakMap<HTMLCanvasElement, { w: number; h: number; dpr: number }>();
+  const waveCacheCanvas = document.createElement('canvas');
+  const waveCacheCtx = waveCacheCanvas.getContext('2d')!;
+  let waveCacheDirty = true;
+  const eqStaticCanvas = document.createElement('canvas');
+  const eqStaticCtx = eqStaticCanvas.getContext('2d')!;
+  let eqStaticDirty = true;
+  let fftBinLut: Int16Array | null = null;
+  let fftLutKey = '';
 
   // DOM refs
   const workspace = document.getElementById('workspace-mix')!;
@@ -258,7 +273,7 @@ export function createMixTab(opts: {
   async function ensureAudioContext(): Promise<AudioContext> {
     enableMediaAudioSession();
     if (!audioCtx || audioCtx.state === 'closed') {
-      audioCtx = new AudioContext();
+      audioCtx = new AudioContext({ latencyHint: 'playback' });
       graph = createMixerGraph(audioCtx, state, true);
       graph.output.connect(audioCtx.destination);
       preFftBuf = new Uint8Array(new ArrayBuffer(graph.analyserPreFFT.frequencyBinCount));
@@ -319,6 +334,8 @@ export function createMixTab(opts: {
     if (audioCtx && graph) {
       applyMixerState(graph, audioCtx, state, immediate);
     }
+    eqStaticDirty = true;
+    waveCacheDirty = true;
     syncFxStatusBadge();
     drawEqCurve();
     drawWaveform();
@@ -471,8 +488,11 @@ export function createMixTab(opts: {
     const mainLayer = layers.find((l) => l.isVideoTrack);
 
     usingDirectVideoAudio = false;
+    useMediaElClock = false;
+    isRestartingLoop = false;
     if (useNativeVideoAudio) {
       const routed = ensureMediaElementRouting(ctx, graph);
+      useMediaElClock = true;
       if (routed && mediaElGain && mediaElPan && mainLayer) {
         const audible = anySolo ? mainLayer.solo : !mainLayer.muted;
         mediaElGain.gain.value = audible ? dbToLinear(mainLayer.gainDb) : 0;
@@ -538,7 +558,9 @@ export function createMixTab(opts: {
   function pausePlayback(): void {
     playRequestSeq += 1;
     if (isPlaying && audioCtx) {
-      currentTimeSec = Math.min(totalDuration(), playStartOffsetSec + (audioCtx.currentTime - playStartCtxTime));
+      currentTimeSec = useMediaElClock
+        ? Math.min(totalDuration(), videoEl.currentTime)
+        : Math.min(totalDuration(), playStartOffsetSec + (audioCtx.currentTime - playStartCtxTime));
     }
     isPlaying = false;
     stopLiveSources();
@@ -580,42 +602,65 @@ export function createMixTab(opts: {
   }
 
   function updateTimecode(): void {
-    timecodeEl.textContent = `${fmtTime(currentTimeSec)} / ${fmtTime(totalDuration())}`;
+    const next = `${fmtTime(currentTimeSec)} / ${fmtTime(totalDuration())}`;
+    if (next !== lastTimecodeText) {
+      lastTimecodeText = next;
+      timecodeEl.textContent = next;
+    }
   }
 
   function decayMetersToZero(): void {
-    meterL.style.width = '0%';
-    meterR.style.width = '0%';
-    grBar.style.width = '0%';
+    meterL.style.transform = 'scaleX(0)';
+    meterR.style.transform = 'scaleX(0)';
+    grBar.style.transform = 'scaleX(0)';
     grVal.textContent = '0.0';
   }
 
   function startMeterLoop(): void {
     if (rafId !== null) return;
-    const tick = () => {
+    lastDiagramMs = 0;
+    const tick = (frameMs: number) => {
       if (!isPlaying || !audioCtx || !graph) {
         rafId = null;
         return;
       }
 
       const dur = totalDuration();
-      currentTimeSec = playStartOffsetSec + (audioCtx.currentTime - playStartCtxTime);
-      if (currentTimeSec >= dur) {
-        if (loopEnabled) {
-          startPlaybackAt(0);
-          rafId = requestAnimationFrame(tick);
-          return;
+      if (useMediaElClock) {
+        // When videoEl drives audio via MediaElementSource, it IS the clock — never seek it!
+        currentTimeSec = videoEl.currentTime;
+        if (videoEl.ended || currentTimeSec >= dur - 0.02) {
+          if (loopEnabled && !isRestartingLoop) {
+            isRestartingLoop = true;
+            void startPlaybackAt(0);
+          } else if (!loopEnabled) {
+            currentTimeSec = dur;
+            pausePlayback();
+            return;
+          }
         }
-        currentTimeSec = dur;
-        pausePlayback();
-        return;
+      } else {
+        currentTimeSec = playStartOffsetSec + (audioCtx.currentTime - playStartCtxTime);
+        if (currentTimeSec >= dur) {
+          if (loopEnabled && !isRestartingLoop) {
+            isRestartingLoop = true;
+            void startPlaybackAt(0);
+            rafId = requestAnimationFrame(tick);
+            return;
+          }
+          if (!loopEnabled) {
+            currentTimeSec = dur;
+            pausePlayback();
+            return;
+          }
+        }
+        // Loose sync threshold (0.40s) prevents stuttering video decoder restarts on mobile/HEVC
+        if (!videoEl.paused && Math.abs(videoEl.currentTime - currentTimeSec) > 0.40) {
+          videoEl.currentTime = currentTimeSec;
+        }
       }
 
-      if (!videoEl.paused && Math.abs(videoEl.currentTime - currentTimeSec) > 0.14) {
-        videoEl.currentTime = currentTimeSec;
-      }
-
-      // L/R Peak VU
+      // L/R Peak VU (GPU-composited scaleX, zero reflow)
       let peakL = 0;
       let peakR = 0;
       if (meterBufL && meterBufR) {
@@ -630,30 +675,34 @@ export function createMixTab(opts: {
           if (a > peakR) peakR = a;
         }
       }
-      const dbToPct = (db: number) => Math.max(0, Math.min(100, ((db + 48) / 48) * 100));
-      meterL.style.width = `${dbToPct(linearToDb(peakL))}%`;
-      meterR.style.width = `${dbToPct(linearToDb(peakR))}%`;
+      const dbToFrac = (db: number) => Math.max(0, Math.min(1, (db + 48) / 48));
+      meterL.style.transform = `scaleX(${dbToFrac(linearToDb(peakL)).toFixed(3)})`;
+      meterR.style.transform = `scaleX(${dbToFrac(linearToDb(peakR)).toFixed(3)})`;
       if (peakL >= 0.99 || peakR >= 0.99) {
-        clipLatched = true;
-        meterClip.classList.add('clipped');
+        if (!clipLatched) {
+          clipLatched = true;
+          meterClip.classList.add('clipped');
+        }
         if (clipTimer !== null) clearTimeout(clipTimer);
         clipTimer = window.setTimeout(() => {
           clipLatched = false;
           meterClip.classList.remove('clipped');
         }, 1200);
-      } else if (!clipLatched) {
-        meterClip.classList.remove('clipped');
       }
 
       // Compressor gain reduction
       const gr = state.compEnabled && !state.bypass ? Math.abs(Math.min(0, graph.compressor.reduction)) : 0;
-      grBar.style.width = `${Math.min(100, (gr / 18) * 100)}%`;
+      grBar.style.transform = `scaleX(${Math.min(1, gr / 18).toFixed(3)})`;
       grVal.textContent = gr > 0.05 ? `-${gr.toFixed(1)}` : '0.0';
 
       updateTimecode();
       drawWaveform();
-      drawEqCurve();
-      drawScope();
+      // Throttle spectrum + oscilloscope diagrams to ~30 fps for smooth audio & UI
+      if (frameMs - lastDiagramMs >= 33) {
+        lastDiagramMs = frameMs;
+        drawEqCurve();
+        drawScope();
+      }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
@@ -666,18 +715,39 @@ export function createMixTab(opts: {
     }
   }
 
-  function resizeCanvasHiDpi(canvas: HTMLCanvasElement): { w: number; h: number } {
-    const rect = canvas.getBoundingClientRect();
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = Math.max(120, Math.round(rect.width));
-    const h = Math.max(40, Math.round(rect.height));
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
+  function invalidateCanvasSize(canvas: HTMLCanvasElement): void {
+    canvasSizeCache.delete(canvas);
+    if (canvas === waveCanvas) waveCacheDirty = true;
+    if (canvas === eqCanvas) eqStaticDirty = true;
+  }
+
+  function resizeCanvasHiDpi(canvas: HTMLCanvasElement): { w: number; h: number; dpr: number } {
+    let cached = canvasSizeCache.get(canvas);
+    if (!cached) {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (rect.width === 0 || rect.height === 0) {
+        return { w: 120, h: 40, dpr };
+      }
+      const w = Math.max(120, Math.round(rect.width));
+      const h = Math.max(40, Math.round(rect.height));
+      cached = { w, h, dpr };
+      canvasSizeCache.set(canvas, cached);
+      if (canvas === waveCanvas) waveCacheDirty = true;
+      if (canvas === eqCanvas) eqStaticDirty = true;
+    }
+    const { w, h, dpr } = cached;
+    const tw = Math.round(w * dpr);
+    const th = Math.round(h * dpr);
+    if (canvas.width !== tw || canvas.height !== th) {
+      canvas.width = tw;
+      canvas.height = th;
+      if (canvas === waveCanvas) waveCacheDirty = true;
+      if (canvas === eqCanvas) eqStaticDirty = true;
     }
     const ctx = canvas.getContext('2d')!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { w, h };
+    return cached;
   }
 
   function drawScope(): void {
@@ -697,7 +767,6 @@ export function createMixTab(opts: {
     if (!isPlaying || !graph || !preTimeBuf || !postTimeBuf) return;
 
     const plot = (buf: Float32Array<ArrayBuffer>, stroke: string, width: number) => {
-      // Find first rising zero-crossing so the wave stays visually stable
       let start = 0;
       for (let i = 1; i < buf.length >> 1; i++) {
         if (buf[i - 1] <= 0 && buf[i] > 0) {
@@ -705,13 +774,16 @@ export function createMixTab(opts: {
           break;
         }
       }
-      const len = Math.max(64, buf.length - start);
+      const len = Math.max(32, buf.length - start);
+      const xStep = w / (len - 1);
+      const mid = h * 0.5;
+      const amp = h * 0.44;
       scopeCtx.beginPath();
       for (let i = 0; i < len; i++) {
-        const x = (i / (len - 1)) * w;
-        const y = h * 0.5 - Math.max(-1, Math.min(1, buf[start + i])) * (h * 0.44);
-        if (i === 0) scopeCtx.moveTo(x, y);
-        else scopeCtx.lineTo(x, y);
+        const s = buf[start + i];
+        const y = mid - (s > 1 ? 1 : s < -1 ? -1 : s) * amp;
+        if (i === 0) scopeCtx.moveTo(0, y);
+        else scopeCtx.lineTo(i * xStep, y);
       }
       scopeCtx.strokeStyle = stroke;
       scopeCtx.lineWidth = width;
@@ -724,33 +796,40 @@ export function createMixTab(opts: {
     plot(postTimeBuf, '#4a9eff', 1.75);
   }
 
-  function drawWaveform(): void {
-    const { w, h } = resizeCanvasHiDpi(waveCanvas);
-    waveCtx.clearRect(0, 0, w, h);
-    waveCtx.fillStyle = '#0c0e13';
-    waveCtx.fillRect(0, 0, w, h);
+  function rebuildWaveCache(w: number, h: number, dpr: number): void {
+    const tw = Math.round(w * dpr);
+    const th = Math.round(h * dpr);
+    if (waveCacheCanvas.width !== tw || waveCacheCanvas.height !== th) {
+      waveCacheCanvas.width = tw;
+      waveCacheCanvas.height = th;
+    }
+    waveCacheCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    waveCacheCtx.fillStyle = '#0c0e13';
+    waveCacheCtx.fillRect(0, 0, w, h);
 
     // Subtle center line
-    waveCtx.strokeStyle = 'rgba(255,255,255,0.08)';
-    waveCtx.lineWidth = 1;
-    waveCtx.beginPath();
-    waveCtx.moveTo(0, h * 0.5);
-    waveCtx.lineTo(w, h * 0.5);
-    waveCtx.stroke();
+    waveCacheCtx.strokeStyle = 'rgba(255,255,255,0.08)';
+    waveCacheCtx.lineWidth = 1;
+    waveCacheCtx.beginPath();
+    waveCacheCtx.moveTo(0, h * 0.5);
+    waveCacheCtx.lineTo(w, h * 0.5);
+    waveCacheCtx.stroke();
 
     const dur = totalDuration();
-    if (!videoInfo || layers.length === 0 || dur <= 0) return;
+    if (!videoInfo || layers.length === 0 || dur <= 0) {
+      waveCacheDirty = false;
+      return;
+    }
 
     const anySolo = layers.some((l) => l.solo);
     const primary = layers[0];
     const barCount = Math.max(40, Math.floor(w / 2.2));
     const barW = w / barCount;
 
-    // Draw each visible layer (main in accent blue, added layers in emerald)
     for (const layer of layers) {
       const audible = anySolo ? layer.solo : !layer.muted;
       const gainScale = audible ? Math.min(2.2, dbToLinear(layer.gainDb + (layer.isVideoTrack ? state.inputGainDb : 0))) : 0.15;
-      waveCtx.fillStyle = layer.isVideoTrack
+      waveCacheCtx.fillStyle = layer.isVideoTrack
         ? audible ? 'rgba(47, 129, 247, 0.72)' : 'rgba(100, 107, 124, 0.25)'
         : audible ? 'rgba(34, 197, 94, 0.58)' : 'rgba(100, 107, 124, 0.2)';
 
@@ -763,50 +842,58 @@ export function createMixTab(opts: {
         const pIdx = Math.min(peaks.length - 1, Math.floor((lt / layerDur) * peaks.length));
         const amp = Math.min(1, peaks[pIdx] * gainScale);
         const bh = Math.max(1.5, amp * (h * 0.84));
-        const x = i * barW;
-        waveCtx.fillRect(x, (h - bh) * 0.5, Math.max(1, barW - 0.8), bh);
+        waveCacheCtx.fillRect(i * barW, (h - bh) * 0.5, Math.max(1, barW - 0.8), bh);
       }
     }
 
-    // Draw Fade In / Fade Out envelopes
     if (!state.bypass && primary) {
       if (state.fadeInSec > 0.01) {
         const fx = Math.min(w, (state.fadeInSec / dur) * w);
-        waveCtx.fillStyle = 'rgba(0, 0, 0, 0.42)';
-        waveCtx.beginPath();
-        waveCtx.moveTo(0, 0);
-        waveCtx.lineTo(fx, 0);
-        waveCtx.lineTo(0, h);
-        waveCtx.closePath();
-        waveCtx.fill();
+        waveCacheCtx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+        waveCacheCtx.beginPath();
+        waveCacheCtx.moveTo(0, 0);
+        waveCacheCtx.lineTo(fx, 0);
+        waveCacheCtx.lineTo(0, h);
+        waveCacheCtx.closePath();
+        waveCacheCtx.fill();
 
-        waveCtx.strokeStyle = 'rgba(234, 179, 8, 0.75)';
-        waveCtx.lineWidth = 1.5;
-        waveCtx.beginPath();
-        waveCtx.moveTo(0, h - 2);
-        waveCtx.lineTo(fx, 2);
-        waveCtx.stroke();
+        waveCacheCtx.strokeStyle = 'rgba(234, 179, 8, 0.75)';
+        waveCacheCtx.lineWidth = 1.5;
+        waveCacheCtx.beginPath();
+        waveCacheCtx.moveTo(0, h - 2);
+        waveCacheCtx.lineTo(fx, 2);
+        waveCacheCtx.stroke();
       }
       if (state.fadeOutSec > 0.01) {
         const fx = Math.max(0, w - (state.fadeOutSec / dur) * w);
-        waveCtx.fillStyle = 'rgba(0, 0, 0, 0.42)';
-        waveCtx.beginPath();
-        waveCtx.moveTo(w, 0);
-        waveCtx.lineTo(fx, 0);
-        waveCtx.lineTo(w, h);
-        waveCtx.closePath();
-        waveCtx.fill();
+        waveCacheCtx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+        waveCacheCtx.beginPath();
+        waveCacheCtx.moveTo(w, 0);
+        waveCacheCtx.lineTo(fx, 0);
+        waveCacheCtx.lineTo(w, h);
+        waveCacheCtx.closePath();
+        waveCacheCtx.fill();
 
-        waveCtx.strokeStyle = 'rgba(234, 179, 8, 0.75)';
-        waveCtx.lineWidth = 1.5;
-        waveCtx.beginPath();
-        waveCtx.moveTo(fx, 2);
-        waveCtx.lineTo(w, h - 2);
-        waveCtx.stroke();
+        waveCacheCtx.strokeStyle = 'rgba(234, 179, 8, 0.75)';
+        waveCacheCtx.lineWidth = 1.5;
+        waveCacheCtx.beginPath();
+        waveCacheCtx.moveTo(fx, 2);
+        waveCacheCtx.lineTo(w, h - 2);
+        waveCacheCtx.stroke();
       }
     }
+    waveCacheDirty = false;
+  }
 
-    // Playhead
+  function drawWaveform(): void {
+    const { w, h, dpr } = resizeCanvasHiDpi(waveCanvas);
+    if (waveCacheDirty) {
+      rebuildWaveCache(w, h, dpr);
+    }
+    waveCtx.drawImage(waveCacheCanvas, 0, 0, w, h);
+
+    const dur = totalDuration();
+    if (!videoInfo || dur <= 0) return;
     const px = Math.max(0, Math.min(w, (currentTimeSec / dur) * w));
     waveCtx.fillStyle = 'rgba(255,255,255,0.06)';
     waveCtx.fillRect(0, 0, px, h);
@@ -818,65 +905,157 @@ export function createMixTab(opts: {
     waveCtx.stroke();
   }
 
-  function drawEqCurve(): void {
-    const { w, h } = resizeCanvasHiDpi(eqCanvas);
-    eqCtx.clearRect(0, 0, w, h);
-    eqCtx.fillStyle = '#0c0e13';
-    eqCtx.fillRect(0, 0, w, h);
+  function rebuildEqStaticLayer(w: number, h: number, dpr: number, sr: number): void {
+    const tw = Math.round(w * dpr);
+    const th = Math.round(h * dpr);
+    if (eqStaticCanvas.width !== tw || eqStaticCanvas.height !== th) {
+      eqStaticCanvas.width = tw;
+      eqStaticCanvas.height = th;
+    }
+    eqStaticCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    eqStaticCtx.fillStyle = '#0c0e13';
+    eqStaticCtx.fillRect(0, 0, w, h);
 
     const gridFreqs = [50, 100, 250, 500, 1000, 2000, 5000, 10000];
     const gridDbs = [-12, -6, 0, 6, 12];
 
-    eqCtx.font = '10px "JetBrains Mono", monospace';
-    eqCtx.textAlign = 'center';
+    eqStaticCtx.font = '10px "JetBrains Mono", monospace';
+    eqStaticCtx.textAlign = 'center';
     for (const f of gridFreqs) {
       const x = freqToNormX(f) * w;
-      eqCtx.strokeStyle = 'rgba(255,255,255,0.06)';
-      eqCtx.lineWidth = 1;
-      eqCtx.beginPath();
-      eqCtx.moveTo(x, 0);
-      eqCtx.lineTo(x, h);
-      eqCtx.stroke();
-      eqCtx.fillStyle = 'rgba(152,160,176,0.55)';
-      eqCtx.fillText(fmtFreq(f), x, h - 5);
+      eqStaticCtx.strokeStyle = 'rgba(255,255,255,0.06)';
+      eqStaticCtx.lineWidth = 1;
+      eqStaticCtx.beginPath();
+      eqStaticCtx.moveTo(x, 0);
+      eqStaticCtx.lineTo(x, h);
+      eqStaticCtx.stroke();
+      eqStaticCtx.fillStyle = 'rgba(152,160,176,0.55)';
+      eqStaticCtx.fillText(fmtFreq(f), x, h - 5);
     }
 
-    eqCtx.textAlign = 'left';
+    eqStaticCtx.textAlign = 'left';
     for (const d of gridDbs) {
       const y = dbToNormY(d) * h;
-      eqCtx.strokeStyle = d === 0 ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.05)';
-      eqCtx.lineWidth = 1;
-      eqCtx.beginPath();
-      eqCtx.moveTo(0, y);
-      eqCtx.lineTo(w, y);
-      eqCtx.stroke();
+      eqStaticCtx.strokeStyle = d === 0 ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.05)';
+      eqStaticCtx.lineWidth = 1;
+      eqStaticCtx.beginPath();
+      eqStaticCtx.moveTo(0, y);
+      eqStaticCtx.lineTo(w, y);
+      eqStaticCtx.stroke();
       if (d !== 0) {
-        eqCtx.fillStyle = 'rgba(152,160,176,0.45)';
-        eqCtx.fillText(`${d > 0 ? '+' : ''}${d}`, 4, y - 3);
+        eqStaticCtx.fillStyle = 'rgba(152,160,176,0.45)';
+        eqStaticCtx.fillText(`${d > 0 ? '+' : ''}${d}`, 4, y - 3);
       }
     }
 
-    // Dual live FFT spectrum analyzer (Pre = gray ghost line, Post = blue filled curve)
+    const isEqActive = state.eqEnabled && !state.bypass;
+    const curveColor = isEqActive ? '#4a9eff' : '#646b7c';
+    const fillColor = isEqActive ? 'rgba(47, 129, 247, 0.16)' : 'rgba(100, 107, 124, 0.08)';
+    const samples = Math.max(96, Math.floor(w / 3));
+
+    // Individual band lobe highlight while hovering/dragging
+    const focusIdx = draggingEqIdx ?? hoveredEqIdx;
+    if (focusIdx !== null && isEqActive) {
+      const band = state.eq[focusIdx];
+      eqStaticCtx.beginPath();
+      for (let i = 0; i <= samples; i++) {
+        const nx = i / samples;
+        const f = normXToFreq(nx);
+        const db = computeCombinedResponseDb([band], true, 20, 20000, f, sr);
+        const x = nx * w;
+        const y = dbToNormY(db) * h;
+        if (i === 0) eqStaticCtx.moveTo(x, y);
+        else eqStaticCtx.lineTo(x, y);
+      }
+      eqStaticCtx.lineTo(w, h * 0.5);
+      eqStaticCtx.lineTo(0, h * 0.5);
+      eqStaticCtx.closePath();
+      eqStaticCtx.fillStyle = 'rgba(255, 255, 255, 0.10)';
+      eqStaticCtx.fill();
+    }
+
+    // Combined EQ + HPF + LPF curve
+    eqStaticCtx.beginPath();
+    for (let i = 0; i <= samples; i++) {
+      const nx = i / samples;
+      const f = normXToFreq(nx);
+      const db = state.bypass ? 0 : computeCombinedResponseDb(state.eq, state.eqEnabled, state.hpfFreq, state.lpfFreq, f, sr);
+      const x = nx * w;
+      const y = dbToNormY(db) * h;
+      if (i === 0) eqStaticCtx.moveTo(x, y);
+      else eqStaticCtx.lineTo(x, y);
+    }
+    eqStaticCtx.strokeStyle = curveColor;
+    eqStaticCtx.lineWidth = 2;
+    eqStaticCtx.stroke();
+
+    eqStaticCtx.lineTo(w, h * 0.5);
+    eqStaticCtx.lineTo(0, h * 0.5);
+    eqStaticCtx.closePath();
+    eqStaticCtx.fillStyle = fillColor;
+    eqStaticCtx.fill();
+
+    // 5 draggable control nodes
+    state.eq.forEach((band, idx) => {
+      const x = freqToNormX(band.freq) * w;
+      const y = dbToNormY(state.eqEnabled ? band.gainDb : 0) * h;
+      const isHot = draggingEqIdx === idx || hoveredEqIdx === idx;
+      eqStaticCtx.beginPath();
+      eqStaticCtx.arc(x, y, isHot ? 7.5 : 6, 0, Math.PI * 2);
+      eqStaticCtx.fillStyle = isHot ? '#ffffff' : isEqActive ? '#2f81f7' : '#4b5563';
+      eqStaticCtx.fill();
+      eqStaticCtx.lineWidth = 2;
+      eqStaticCtx.strokeStyle = '#0c0e13';
+      eqStaticCtx.stroke();
+    });
+
+    eqStaticDirty = false;
+  }
+
+  function ensureFftBinLut(steps: number, binCount: number, sr: number): Int16Array {
+    const key = `${steps}:${binCount}:${sr}`;
+    if (fftBinLut && fftLutKey === key) return fftBinLut;
+    const lut = new Int16Array(steps + 1);
+    const invNyq = 1 / (sr * 0.5);
+    for (let i = 0; i <= steps; i++) {
+      const freq = normXToFreq(i / steps);
+      lut[i] = Math.min(binCount - 1, Math.max(0, Math.round(freq * invNyq * binCount)));
+    }
+    fftBinLut = lut;
+    fftLutKey = key;
+    return lut;
+  }
+
+  function drawEqCurve(): void {
+    const { w, h, dpr } = resizeCanvasHiDpi(eqCanvas);
+    const sr = audioCtx?.sampleRate ?? 48000;
+    if (eqStaticDirty) {
+      rebuildEqStaticLayer(w, h, dpr, sr);
+    }
+
+    // Blit cached grid + response curve + nodes
+    eqCtx.drawImage(eqStaticCanvas, 0, 0, w, h);
+
+    // Overlay live Pre vs Post FFT spectrum using precomputed bin LUT (zero Math.pow per frame)
     if (isPlaying && graph && audioCtx && preFftBuf && fftBuf) {
-      const sr = audioCtx.sampleRate;
+      const binCount = fftBuf.length;
+      const steps = Math.max(72, Math.floor(w / 3));
+      const lut = ensureFftBinLut(steps, binCount, sr);
+      const xStep = w / steps;
+      const yScale = (h * 0.88) / 255;
+
       const drawSpectrum = (
         data: Uint8Array<ArrayBuffer>,
         fill: string | null,
         stroke: string,
         lineWidth: number
       ) => {
-        const binCount = data.length;
-        const steps = Math.max(90, Math.floor(w / 2));
         eqCtx.beginPath();
         if (fill) eqCtx.moveTo(0, h);
         for (let i = 0; i <= steps; i++) {
-          const x = (i / steps) * w;
-          const freq = normXToFreq(i / steps);
-          const bin = Math.min(binCount - 1, Math.max(0, Math.round((freq / (sr * 0.5)) * binCount)));
-          const v = data[bin] / 255;
-          const y = h - v * (h * 0.88);
-          if (i === 0 && !fill) eqCtx.moveTo(x, y);
-          else eqCtx.lineTo(x, y);
+          const y = h - data[lut[i]] * yScale;
+          if (i === 0 && !fill) eqCtx.moveTo(0, y);
+          else eqCtx.lineTo(i * xStep, y);
         }
         if (fill) {
           eqCtx.lineTo(w, h);
@@ -894,68 +1073,6 @@ export function createMixTab(opts: {
       drawSpectrum(preFftBuf, null, 'rgba(156, 163, 175, 0.55)', 1.2);
       drawSpectrum(fftBuf, 'rgba(47, 129, 247, 0.16)', 'rgba(96, 165, 250, 0.65)', 1.3);
     }
-
-    // Combined EQ + HPF + LPF frequency response curve
-    const sr = audioCtx?.sampleRate ?? 48000;
-    const isEqActive = state.eqEnabled && !state.bypass;
-    const curveColor = isEqActive ? '#4a9eff' : '#646b7c';
-    const fillColor = isEqActive ? 'rgba(47, 129, 247, 0.18)' : 'rgba(100, 107, 124, 0.08)';
-    const samples = Math.max(100, Math.floor(w / 2));
-
-    // Individual band lobe highlight while hovering/dragging
-    const focusIdx = draggingEqIdx ?? hoveredEqIdx;
-    if (focusIdx !== null && isEqActive) {
-      const band = state.eq[focusIdx];
-      eqCtx.beginPath();
-      for (let i = 0; i <= samples; i++) {
-        const nx = i / samples;
-        const f = normXToFreq(nx);
-        const db = computeCombinedResponseDb([band], true, 20, 20000, f, sr);
-        const x = nx * w;
-        const y = dbToNormY(db) * h;
-        if (i === 0) eqCtx.moveTo(x, y);
-        else eqCtx.lineTo(x, y);
-      }
-      eqCtx.lineTo(w, h * 0.5);
-      eqCtx.lineTo(0, h * 0.5);
-      eqCtx.closePath();
-      eqCtx.fillStyle = 'rgba(255, 255, 255, 0.10)';
-      eqCtx.fill();
-    }
-
-    eqCtx.beginPath();
-    for (let i = 0; i <= samples; i++) {
-      const nx = i / samples;
-      const f = normXToFreq(nx);
-      const db = state.bypass ? 0 : computeCombinedResponseDb(state.eq, state.eqEnabled, state.hpfFreq, state.lpfFreq, f, sr);
-      const x = nx * w;
-      const y = dbToNormY(db) * h;
-      if (i === 0) eqCtx.moveTo(x, y);
-      else eqCtx.lineTo(x, y);
-    }
-    eqCtx.strokeStyle = curveColor;
-    eqCtx.lineWidth = 2;
-    eqCtx.stroke();
-
-    eqCtx.lineTo(w, h * 0.5);
-    eqCtx.lineTo(0, h * 0.5);
-    eqCtx.closePath();
-    eqCtx.fillStyle = fillColor;
-    eqCtx.fill();
-
-    // 5 draggable control nodes
-    state.eq.forEach((band, idx) => {
-      const x = freqToNormX(band.freq) * w;
-      const y = dbToNormY(state.eqEnabled ? band.gainDb : 0) * h;
-      const isHot = draggingEqIdx === idx || hoveredEqIdx === idx;
-      eqCtx.beginPath();
-      eqCtx.arc(x, y, isHot ? 7.5 : 6, 0, Math.PI * 2);
-      eqCtx.fillStyle = isHot ? '#ffffff' : isEqActive ? '#2f81f7' : '#4b5563';
-      eqCtx.fill();
-      eqCtx.lineWidth = 2;
-      eqCtx.strokeStyle = '#0c0e13';
-      eqCtx.stroke();
-    });
   }
 
   function updateEqReadout(band: EqBand | null): void {
@@ -992,6 +1109,7 @@ export function createMixTab(opts: {
         layer.muted = !layer.muted;
         mBtn.classList.toggle('active', layer.muted);
         mBtn.classList.toggle('is-mute', layer.muted);
+        waveCacheDirty = true;
         updateLiveLayerGains();
         drawWaveform();
       });
@@ -1005,6 +1123,7 @@ export function createMixTab(opts: {
         layer.solo = !layer.solo;
         sBtn.classList.toggle('active', layer.solo);
         sBtn.classList.toggle('is-solo', layer.solo);
+        waveCacheDirty = true;
         updateLiveLayerGains();
         drawWaveform();
       });
@@ -1022,6 +1141,7 @@ export function createMixTab(opts: {
           const pos = currentTimeSec;
           if (wasPlaying) pausePlayback();
           layers = layers.filter((l) => l.id !== layer.id);
+          waveCacheDirty = true;
           renderTracksList();
           drawWaveform();
           if (wasPlaying) startPlaybackAt(pos);
@@ -1047,6 +1167,7 @@ export function createMixTab(opts: {
       gainSlider.addEventListener('input', () => {
         layer.gainDb = Number(gainSlider.value);
         gainLbl.textContent = fmtDb(layer.gainDb);
+        waveCacheDirty = true;
         updateLiveLayerGains();
         drawWaveform();
       });
@@ -1075,6 +1196,7 @@ export function createMixTab(opts: {
       offInput.title = 'Offset (ms)';
       offInput.addEventListener('change', () => {
         layer.offsetSec = (Number(offInput.value) || 0) / 1000;
+        waveCacheDirty = true;
         drawWaveform();
         if (isPlaying) startPlaybackAt(currentTimeSec);
       });
@@ -1134,6 +1256,7 @@ export function createMixTab(opts: {
         isVideoTrack: true,
       };
       layers = [mainLayer, ...addedLayers];
+      waveCacheDirty = true;
 
       // Match output container to input extension (.mov -> MOV by default!)
       if (!isTrackSwitch) {
@@ -1195,6 +1318,7 @@ export function createMixTab(opts: {
         solo: false,
         isVideoTrack: false,
       });
+      waveCacheDirty = true;
       renderTracksList();
       drawWaveform();
       syncButtons();
@@ -1467,6 +1591,7 @@ export function createMixTab(opts: {
       if (idx === null) return;
       draggingEqIdx = idx;
       hoveredEqIdx = idx;
+      eqStaticDirty = true;
       eqCanvas.setPointerCapture(e.pointerId);
       updateEqReadout(state.eq[idx]);
       drawEqCurve();
@@ -1477,6 +1602,7 @@ export function createMixTab(opts: {
         eqCanvas.style.cursor = hover !== null ? 'grab' : 'crosshair';
         if (hover !== hoveredEqIdx) {
           hoveredEqIdx = hover;
+          eqStaticDirty = true;
           updateEqReadout(hover !== null ? state.eq[hover] : null);
           drawEqCurve();
         }
@@ -1497,11 +1623,13 @@ export function createMixTab(opts: {
     eqCanvas.addEventListener('pointerleave', () => {
       if (draggingEqIdx !== null || hoveredEqIdx === null) return;
       hoveredEqIdx = null;
+      eqStaticDirty = true;
       updateEqReadout(null);
       drawEqCurve();
     });
     eqCanvas.addEventListener('pointerup', () => {
       draggingEqIdx = null;
+      eqStaticDirty = true;
       eqCanvas.style.cursor = 'crosshair';
       drawEqCurve();
     });
@@ -1595,6 +1723,9 @@ export function createMixTab(opts: {
     });
 
     window.addEventListener('resize', () => {
+      invalidateCanvasSize(waveCanvas);
+      invalidateCanvasSize(eqCanvas);
+      invalidateCanvasSize(scopeCanvas);
       if (!isActive) return;
       drawWaveform();
       drawEqCurve();
@@ -1614,6 +1745,9 @@ export function createMixTab(opts: {
         pausePlayback();
       } else {
         requestAnimationFrame(() => {
+          invalidateCanvasSize(waveCanvas);
+          invalidateCanvasSize(eqCanvas);
+          invalidateCanvasSize(scopeCanvas);
           drawWaveform();
           drawEqCurve();
           drawScope();
