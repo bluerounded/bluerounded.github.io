@@ -23,3 +23,5 @@ The Convert tab's optional ML optical music recognition engine uses:
 - pdfjs-dist (https://github.com/mozilla/pdf.js), Apache License 2.0
 - Leland SMuFL music engraving font (MuseScore), SIL Open Font License 1.1
 - rustysynth, MIT License
+- mediabunny (https://mediabunny.dev/), Mozilla Public License 2.0 (MPL-2.0)
+

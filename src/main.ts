@@ -14,6 +14,7 @@ import {
 import { renderPartsList } from './ui/controls';
 import { createConvertTab } from './ui/convertTab';
 import { createExportModal } from './ui/exportModal';
+import { createMixTab } from './ui/mixTab';
 
 const bridge = new EngineBridge();
 
@@ -26,7 +27,7 @@ let scoreMeta: ScoreMetadata | null = null;
 let synthDebounceTimer: number | null = null;
 let exportAbort: AbortController | null = null;
 let toastTimer: number | null = null;
-let activeMode: 'video' | 'convert' = 'video';
+let activeMode: 'video' | 'convert' | 'mix' = 'video';
 
 // DOM refs
 const previewCanvas = document.getElementById('preview-canvas') as HTMLCanvasElement;
@@ -514,17 +515,22 @@ function wireEvents(): void {
     }
   });
 
-  // Top-level Mode Tabs (Video | Convert) — completely isolated workspaces
+  // Top-level Mode Tabs (Video | Convert | Mix) — completely isolated workspaces
   const videoWorkspace = document.getElementById('workspace-video')!;
   const convertWorkspace = document.getElementById('workspace-convert')!;
+  const mixWorkspace = document.getElementById('workspace-mix')!;
   const videoOnlyEls = Array.from(document.querySelectorAll<HTMLElement>('[data-video-only]'));
 
   let convertTab: ReturnType<typeof createConvertTab> | null = null;
-  const switchMode = (mode: 'video' | 'convert') => {
+  let mixTab: ReturnType<typeof createMixTab> | null = null;
+  const switchMode = (mode: 'video' | 'convert' | 'mix') => {
     activeMode = mode;
     const isVideo = mode === 'video';
+    const isConvert = mode === 'convert';
+    const isMix = mode === 'mix';
     videoWorkspace.hidden = !isVideo;
-    convertWorkspace.hidden = isVideo;
+    convertWorkspace.hidden = !isConvert;
+    mixWorkspace.hidden = !isMix;
     for (const el of videoOnlyEls) {
       el.hidden = !isVideo;
     }
@@ -537,7 +543,7 @@ function wireEvents(): void {
       player.pause();
       syncPlayButton();
     }
-    if (!isVideo && !convertTab) {
+    if (isConvert && !convertTab) {
       convertTab = createConvertTab({
         showToast,
         onSendToVideo: (msczBytes, filename) => {
@@ -546,12 +552,17 @@ function wireEvents(): void {
         },
       });
     }
-    convertTab?.setActive(!isVideo);
+    if (isMix && !mixTab) {
+      mixTab = createMixTab({ showToast });
+    }
+    convertTab?.setActive(isConvert);
+    mixTab?.setActive(isMix);
   };
 
   document.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const mode = btn.dataset.mode === 'convert' ? 'convert' : 'video';
+      const raw = btn.dataset.mode;
+      const mode: 'video' | 'convert' | 'mix' = raw === 'convert' ? 'convert' : raw === 'mix' ? 'mix' : 'video';
       switchMode(mode);
     });
   });
