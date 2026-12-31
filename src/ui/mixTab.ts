@@ -100,6 +100,10 @@ export function createMixTab(opts: {
   // Audio playback state
   let audioCtx: AudioContext | null = null;
   let graph: LiveMixerNodes | null = null;
+  let mediaElSource: MediaElementAudioSourceNode | null = null;
+  let mediaElGain: GainNode | null = null;
+  let mediaElPan: StereoPannerNode | null = null;
+  let usingDirectVideoAudio = false;
   let activeSources: ActiveSourceRef[] = [];
   let isPlaying = false;
   let playStartCtxTime = 0;
@@ -109,10 +113,14 @@ export function createMixTab(opts: {
   let rafId: number | null = null;
   let clipLatched = false;
   let clipTimer: number | null = null;
+  let preFftBuf: Uint8Array<ArrayBuffer> | null = null;
   let fftBuf: Uint8Array<ArrayBuffer> | null = null;
+  let preTimeBuf: Float32Array<ArrayBuffer> | null = null;
+  let postTimeBuf: Float32Array<ArrayBuffer> | null = null;
   let meterBufL: Float32Array<ArrayBuffer> | null = null;
   let meterBufR: Float32Array<ArrayBuffer> | null = null;
   let draggingEqIdx: number | null = null;
+  let hoveredEqIdx: number | null = null;
   let scrubbingWave = false;
   let exportAbort: AbortController | null = null;
 
@@ -156,10 +164,13 @@ export function createMixTab(opts: {
 
   const waveCanvas = document.getElementById('mix-wave-canvas') as HTMLCanvasElement;
   const waveCtx = waveCanvas.getContext('2d')!;
+  const scopeCanvas = document.getElementById('mix-scope-canvas') as HTMLCanvasElement;
+  const scopeCtx = scopeCanvas.getContext('2d')!;
   const tracksList = document.getElementById('mix-tracks-list')!;
 
   const eqCanvas = document.getElementById('mix-eq-canvas') as HTMLCanvasElement;
   const eqCtx = eqCanvas.getContext('2d')!;
+  const fxStatusEl = document.getElementById('mix-fx-status')!;
   const eqToggle = document.getElementById('mix-eq-enabled') as HTMLInputElement;
   const eqReadout = document.getElementById('mix-eq-readout')!;
 
@@ -250,7 +261,10 @@ export function createMixTab(opts: {
       audioCtx = new AudioContext();
       graph = createMixerGraph(audioCtx, state, true);
       graph.output.connect(audioCtx.destination);
+      preFftBuf = new Uint8Array(new ArrayBuffer(graph.analyserPreFFT.frequencyBinCount));
       fftBuf = new Uint8Array(new ArrayBuffer(graph.analyserFFT.frequencyBinCount));
+      preTimeBuf = new Float32Array(new ArrayBuffer(graph.analyserPreTime.fftSize * 4));
+      postTimeBuf = new Float32Array(new ArrayBuffer(graph.analyserPostTime.fftSize * 4));
       meterBufL = new Float32Array(new ArrayBuffer(graph.analyserL.fftSize * 4));
       meterBufR = new Float32Array(new ArrayBuffer(graph.analyserR.fftSize * 4));
     }
@@ -264,6 +278,39 @@ export function createMixTab(opts: {
     return audioCtx;
   }
 
+  function ensureMediaElementRouting(ctx: AudioContext, g: LiveMixerNodes): boolean {
+    try {
+      if (!mediaElSource) {
+        mediaElSource = ctx.createMediaElementSource(videoEl);
+        mediaElGain = ctx.createGain();
+        mediaElPan = ctx.createStereoPanner();
+        mediaElSource.connect(mediaElGain);
+        mediaElGain.connect(mediaElPan);
+        mediaElPan.connect(g.input);
+      }
+      return true;
+    } catch (err) {
+      console.warn('MediaElementAudioSource unavailable, using direct video audio:', err);
+      return false;
+    }
+  }
+
+  function syncFxStatusBadge(): void {
+    if (state.bypass) {
+      fxStatusEl.textContent = 'Bypass';
+      fxStatusEl.className = 'mix-fx-pill mono is-bypass';
+      fxStatusEl.title = 'Original unmixed audio (A/B bypass)';
+    } else if (usingDirectVideoAudio) {
+      fxStatusEl.textContent = 'Direct';
+      fxStatusEl.className = 'mix-fx-pill mono is-direct';
+      fxStatusEl.title = 'Browser played video audio directly without Web Audio FX';
+    } else {
+      fxStatusEl.textContent = 'FX';
+      fxStatusEl.className = 'mix-fx-pill mono';
+      fxStatusEl.title = 'Live Web Audio DSP active';
+    }
+  }
+
   function totalDuration(): number {
     return videoInfo ? Math.max(0.1, videoInfo.durationSec) : 0;
   }
@@ -272,8 +319,10 @@ export function createMixTab(opts: {
     if (audioCtx && graph) {
       applyMixerState(graph, audioCtx, state, immediate);
     }
+    syncFxStatusBadge();
     drawEqCurve();
     drawWaveform();
+    drawScope();
   }
 
   function syncControlsFromState(): void {
@@ -419,6 +468,29 @@ export function createMixTab(opts: {
     const now = ctx.currentTime;
     const anySolo = layers.some((l) => l.solo);
     const useNativeVideoAudio = !videoInfo.hasOriginalAudio && videoInfo.audioTracks.length > 0;
+    const mainLayer = layers.find((l) => l.isVideoTrack);
+
+    usingDirectVideoAudio = false;
+    if (useNativeVideoAudio) {
+      const routed = ensureMediaElementRouting(ctx, graph);
+      if (routed && mediaElGain && mediaElPan && mainLayer) {
+        const audible = anySolo ? mainLayer.solo : !mainLayer.muted;
+        mediaElGain.gain.value = audible ? dbToLinear(mainLayer.gainDb) : 0;
+        mediaElPan.pan.value = Math.max(-1, Math.min(1, mainLayer.pan));
+        videoEl.muted = false;
+        videoEl.volume = 1;
+      } else {
+        usingDirectVideoAudio = true;
+        const nativeAudible = mainLayer ? (anySolo ? mainLayer.solo : !mainLayer.muted) : false;
+        videoEl.muted = !nativeAudible;
+        if (nativeAudible && mainLayer) {
+          videoEl.volume = Math.max(0, Math.min(1, dbToLinear(mainLayer.gainDb + state.masterGainDb)));
+        }
+      }
+    } else {
+      if (mediaElGain) mediaElGain.gain.value = 0;
+      videoEl.muted = true;
+    }
 
     for (const layer of layers) {
       if (layer.isVideoTrack && useNativeVideoAudio) continue;
@@ -453,13 +525,8 @@ export function createMixTab(opts: {
     currentTimeSec = startSec;
     isPlaying = true;
     syncPlayIcons();
+    syncFxStatusBadge();
 
-    const mainLayer = layers.find((l) => l.isVideoTrack);
-    const nativeAudible = useNativeVideoAudio && mainLayer ? (anySolo ? mainLayer.solo : !mainLayer.muted) : false;
-    videoEl.muted = !nativeAudible;
-    if (nativeAudible && mainLayer) {
-      videoEl.volume = Math.max(0, Math.min(1, dbToLinear(mainLayer.gainDb + state.masterGainDb)));
-    }
     videoEl.currentTime = startSec;
     void videoEl.play().catch(() => {
       // Some unsupported codecs (e.g. HEVC on Linux) can't play in <video>, audio mixing still works!
@@ -475,6 +542,9 @@ export function createMixTab(opts: {
     }
     isPlaying = false;
     stopLiveSources();
+    if (mediaElGain && audioCtx) {
+      mediaElGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.005);
+    }
     videoEl.pause();
     syncPlayIcons();
     stopMeterLoop();
@@ -482,6 +552,7 @@ export function createMixTab(opts: {
     updateTimecode();
     drawWaveform();
     drawEqCurve();
+    drawScope();
   }
 
   function updateLiveLayerGains(): void {
@@ -496,9 +567,14 @@ export function createMixTab(opts: {
     if (videoInfo && !videoInfo.hasOriginalAudio && videoInfo.audioTracks.length > 0) {
       const mainLayer = layers.find((l) => l.isVideoTrack);
       const nativeAudible = mainLayer ? (anySolo ? mainLayer.solo : !mainLayer.muted) : false;
-      videoEl.muted = !nativeAudible;
-      if (nativeAudible && mainLayer) {
-        videoEl.volume = Math.max(0, Math.min(1, dbToLinear(mainLayer.gainDb + state.masterGainDb)));
+      if (mediaElGain && mediaElPan && audioCtx && !usingDirectVideoAudio && mainLayer) {
+        mediaElGain.gain.setTargetAtTime(nativeAudible ? dbToLinear(mainLayer.gainDb) : 0, audioCtx.currentTime, 0.01);
+        mediaElPan.pan.setTargetAtTime(Math.max(-1, Math.min(1, mainLayer.pan)), audioCtx.currentTime, 0.01);
+      } else {
+        videoEl.muted = !nativeAudible;
+        if (nativeAudible && mainLayer) {
+          videoEl.volume = Math.max(0, Math.min(1, dbToLinear(mainLayer.gainDb + state.masterGainDb)));
+        }
       }
     }
   }
@@ -577,6 +653,7 @@ export function createMixTab(opts: {
       updateTimecode();
       drawWaveform();
       drawEqCurve();
+      drawScope();
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
@@ -593,7 +670,7 @@ export function createMixTab(opts: {
     const rect = canvas.getBoundingClientRect();
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.max(120, Math.round(rect.width));
-    const h = Math.max(60, Math.round(rect.height));
+    const h = Math.max(40, Math.round(rect.height));
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -601,6 +678,50 @@ export function createMixTab(opts: {
     const ctx = canvas.getContext('2d')!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     return { w, h };
+  }
+
+  function drawScope(): void {
+    const { w, h } = resizeCanvasHiDpi(scopeCanvas);
+    scopeCtx.clearRect(0, 0, w, h);
+    scopeCtx.fillStyle = '#0c0e13';
+    scopeCtx.fillRect(0, 0, w, h);
+
+    // Center zero line
+    scopeCtx.strokeStyle = 'rgba(255,255,255,0.08)';
+    scopeCtx.lineWidth = 1;
+    scopeCtx.beginPath();
+    scopeCtx.moveTo(0, h * 0.5);
+    scopeCtx.lineTo(w, h * 0.5);
+    scopeCtx.stroke();
+
+    if (!isPlaying || !graph || !preTimeBuf || !postTimeBuf) return;
+
+    const plot = (buf: Float32Array<ArrayBuffer>, stroke: string, width: number) => {
+      // Find first rising zero-crossing so the wave stays visually stable
+      let start = 0;
+      for (let i = 1; i < buf.length >> 1; i++) {
+        if (buf[i - 1] <= 0 && buf[i] > 0) {
+          start = i;
+          break;
+        }
+      }
+      const len = Math.max(64, buf.length - start);
+      scopeCtx.beginPath();
+      for (let i = 0; i < len; i++) {
+        const x = (i / (len - 1)) * w;
+        const y = h * 0.5 - Math.max(-1, Math.min(1, buf[start + i])) * (h * 0.44);
+        if (i === 0) scopeCtx.moveTo(x, y);
+        else scopeCtx.lineTo(x, y);
+      }
+      scopeCtx.strokeStyle = stroke;
+      scopeCtx.lineWidth = width;
+      scopeCtx.stroke();
+    };
+
+    graph.analyserPreTime.getFloatTimeDomainData(preTimeBuf);
+    graph.analyserPostTime.getFloatTimeDomainData(postTimeBuf);
+    plot(preTimeBuf, 'rgba(156, 163, 175, 0.55)', 1.25);
+    plot(postTimeBuf, '#4a9eff', 1.75);
   }
 
   function drawWaveform(): void {
@@ -735,35 +856,73 @@ export function createMixTab(opts: {
       }
     }
 
-    // Live FFT spectrum silhouette
-    if (isPlaying && graph && audioCtx && fftBuf) {
-      graph.analyserFFT.getByteFrequencyData(fftBuf);
+    // Dual live FFT spectrum analyzer (Pre = gray ghost line, Post = blue filled curve)
+    if (isPlaying && graph && audioCtx && preFftBuf && fftBuf) {
       const sr = audioCtx.sampleRate;
-      const binCount = fftBuf.length;
-      eqCtx.beginPath();
-      eqCtx.moveTo(0, h);
-      const steps = Math.max(80, Math.floor(w / 2));
-      for (let i = 0; i <= steps; i++) {
-        const x = (i / steps) * w;
-        const freq = normXToFreq(i / steps);
-        const bin = Math.min(binCount - 1, Math.max(0, Math.round((freq / (sr * 0.5)) * binCount)));
-        const v = fftBuf[bin] / 255;
-        const y = h - v * (h * 0.85);
-        eqCtx.lineTo(x, y);
-      }
-      eqCtx.lineTo(w, h);
-      eqCtx.closePath();
-      eqCtx.fillStyle = 'rgba(47, 129, 247, 0.14)';
-      eqCtx.fill();
+      const drawSpectrum = (
+        data: Uint8Array<ArrayBuffer>,
+        fill: string | null,
+        stroke: string,
+        lineWidth: number
+      ) => {
+        const binCount = data.length;
+        const steps = Math.max(90, Math.floor(w / 2));
+        eqCtx.beginPath();
+        if (fill) eqCtx.moveTo(0, h);
+        for (let i = 0; i <= steps; i++) {
+          const x = (i / steps) * w;
+          const freq = normXToFreq(i / steps);
+          const bin = Math.min(binCount - 1, Math.max(0, Math.round((freq / (sr * 0.5)) * binCount)));
+          const v = data[bin] / 255;
+          const y = h - v * (h * 0.88);
+          if (i === 0 && !fill) eqCtx.moveTo(x, y);
+          else eqCtx.lineTo(x, y);
+        }
+        if (fill) {
+          eqCtx.lineTo(w, h);
+          eqCtx.closePath();
+          eqCtx.fillStyle = fill;
+          eqCtx.fill();
+        }
+        eqCtx.strokeStyle = stroke;
+        eqCtx.lineWidth = lineWidth;
+        eqCtx.stroke();
+      };
+
+      graph.analyserPreFFT.getByteFrequencyData(preFftBuf);
+      graph.analyserFFT.getByteFrequencyData(fftBuf);
+      drawSpectrum(preFftBuf, null, 'rgba(156, 163, 175, 0.55)', 1.2);
+      drawSpectrum(fftBuf, 'rgba(47, 129, 247, 0.16)', 'rgba(96, 165, 250, 0.65)', 1.3);
     }
 
     // Combined EQ + HPF + LPF frequency response curve
     const sr = audioCtx?.sampleRate ?? 48000;
     const isEqActive = state.eqEnabled && !state.bypass;
     const curveColor = isEqActive ? '#4a9eff' : '#646b7c';
-    const fillColor = isEqActive ? 'rgba(47, 129, 247, 0.2)' : 'rgba(100, 107, 124, 0.1)';
-
+    const fillColor = isEqActive ? 'rgba(47, 129, 247, 0.18)' : 'rgba(100, 107, 124, 0.08)';
     const samples = Math.max(100, Math.floor(w / 2));
+
+    // Individual band lobe highlight while hovering/dragging
+    const focusIdx = draggingEqIdx ?? hoveredEqIdx;
+    if (focusIdx !== null && isEqActive) {
+      const band = state.eq[focusIdx];
+      eqCtx.beginPath();
+      for (let i = 0; i <= samples; i++) {
+        const nx = i / samples;
+        const f = normXToFreq(nx);
+        const db = computeCombinedResponseDb([band], true, 20, 20000, f, sr);
+        const x = nx * w;
+        const y = dbToNormY(db) * h;
+        if (i === 0) eqCtx.moveTo(x, y);
+        else eqCtx.lineTo(x, y);
+      }
+      eqCtx.lineTo(w, h * 0.5);
+      eqCtx.lineTo(0, h * 0.5);
+      eqCtx.closePath();
+      eqCtx.fillStyle = 'rgba(255, 255, 255, 0.10)';
+      eqCtx.fill();
+    }
+
     eqCtx.beginPath();
     for (let i = 0; i <= samples; i++) {
       const nx = i / samples;
@@ -788,7 +947,7 @@ export function createMixTab(opts: {
     state.eq.forEach((band, idx) => {
       const x = freqToNormX(band.freq) * w;
       const y = dbToNormY(state.eqEnabled ? band.gainDb : 0) * h;
-      const isHot = draggingEqIdx === idx;
+      const isHot = draggingEqIdx === idx || hoveredEqIdx === idx;
       eqCtx.beginPath();
       eqCtx.arc(x, y, isHot ? 7.5 : 6, 0, Math.PI * 2);
       eqCtx.fillStyle = isHot ? '#ffffff' : isEqActive ? '#2f81f7' : '#4b5563';
@@ -801,7 +960,7 @@ export function createMixTab(opts: {
 
   function updateEqReadout(band: EqBand | null): void {
     if (!band) {
-      eqReadout.textContent = 'Drag nodes · Wheel Q · Dbl-click reset';
+      eqReadout.textContent = 'Drag · Wheel Q · Dbl-click';
       return;
     }
     eqReadout.textContent = `${band.label} · ${fmtFreq(band.freq)} Hz · ${fmtDb(band.gainDb)} · Q ${band.q.toFixed(1)}`;
@@ -1298,7 +1457,7 @@ export function createMixTab(opts: {
         const bx = freqToNormX(band.freq) * rect.width;
         const by = dbToNormY(state.eqEnabled ? band.gainDb : 0) * rect.height;
         const d = Math.hypot(bx - x, by - y);
-        if (d <= 16 && (!best || d < best.dist)) best = { idx, dist: d };
+        if (d <= 22 && (!best || d < best.dist)) best = { idx, dist: d };
       });
       return best ? (best as { idx: number; dist: number }).idx : null;
     };
@@ -1307,6 +1466,7 @@ export function createMixTab(opts: {
       const idx = hitEqNode(e.clientX, e.clientY);
       if (idx === null) return;
       draggingEqIdx = idx;
+      hoveredEqIdx = idx;
       eqCanvas.setPointerCapture(e.pointerId);
       updateEqReadout(state.eq[idx]);
       drawEqCurve();
@@ -1315,7 +1475,11 @@ export function createMixTab(opts: {
       if (draggingEqIdx === null) {
         const hover = hitEqNode(e.clientX, e.clientY);
         eqCanvas.style.cursor = hover !== null ? 'grab' : 'crosshair';
-        if (hover !== null) updateEqReadout(state.eq[hover]);
+        if (hover !== hoveredEqIdx) {
+          hoveredEqIdx = hover;
+          updateEqReadout(hover !== null ? state.eq[hover] : null);
+          drawEqCurve();
+        }
         return;
       }
       eqCanvas.style.cursor = 'grabbing';
@@ -1329,6 +1493,12 @@ export function createMixTab(opts: {
       eqToggle.checked = true;
       updateEqReadout(band);
       syncAudioGraph();
+    });
+    eqCanvas.addEventListener('pointerleave', () => {
+      if (draggingEqIdx !== null || hoveredEqIdx === null) return;
+      hoveredEqIdx = null;
+      updateEqReadout(null);
+      drawEqCurve();
     });
     eqCanvas.addEventListener('pointerup', () => {
       draggingEqIdx = null;
@@ -1428,6 +1598,7 @@ export function createMixTab(opts: {
       if (!isActive) return;
       drawWaveform();
       drawEqCurve();
+      drawScope();
     });
   }
 
@@ -1445,6 +1616,7 @@ export function createMixTab(opts: {
         requestAnimationFrame(() => {
           drawWaveform();
           drawEqCurve();
+          drawScope();
         });
       }
     },

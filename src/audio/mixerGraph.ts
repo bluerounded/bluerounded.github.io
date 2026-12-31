@@ -100,7 +100,10 @@ export interface LiveMixerNodes {
   fadeGain: GainNode;
   masterGain: GainNode;
   limiter: DynamicsCompressorNode;
+  analyserPreFFT: AnalyserNode;
   analyserFFT: AnalyserNode;
+  analyserPreTime: AnalyserNode;
+  analyserPostTime: AnalyserNode;
   analyserL: AnalyserNode;
   analyserR: AnalyserNode;
   output: GainNode;
@@ -234,10 +237,24 @@ export function createMixerGraph(ctx: BaseAudioContext, initial: MixerState, inc
 
   const output = ctx.createGain();
 
-  // Meters
+  // Meters & audio diagrams (Pre = raw input before FX, Post = processed output)
+  const analyserPreFFT = ctx.createAnalyser();
+  analyserPreFFT.fftSize = 2048;
+  analyserPreFFT.smoothingTimeConstant = 0.78;
+  analyserPreFFT.minDecibels = -90;
+  analyserPreFFT.maxDecibels = -6;
+
   const analyserFFT = ctx.createAnalyser();
   analyserFFT.fftSize = 2048;
-  analyserFFT.smoothingTimeConstant = 0.8;
+  analyserFFT.smoothingTimeConstant = 0.78;
+  analyserFFT.minDecibels = -90;
+  analyserFFT.maxDecibels = -6;
+
+  const analyserPreTime = ctx.createAnalyser();
+  analyserPreTime.fftSize = 512;
+
+  const analyserPostTime = ctx.createAnalyser();
+  analyserPostTime.fftSize = 512;
 
   const meterSplit = ctx.createChannelSplitter(2);
   const analyserL = ctx.createAnalyser();
@@ -284,7 +301,10 @@ export function createMixerGraph(ctx: BaseAudioContext, initial: MixerState, inc
   bypassGain.connect(output);
 
   if (includeMeters) {
+    input.connect(analyserPreFFT);
+    input.connect(analyserPreTime);
     output.connect(analyserFFT);
+    output.connect(analyserPostTime);
     output.connect(meterSplit);
     meterSplit.connect(analyserL, 0);
     meterSplit.connect(analyserR, 1);
@@ -313,7 +333,10 @@ export function createMixerGraph(ctx: BaseAudioContext, initial: MixerState, inc
     fadeGain,
     masterGain,
     limiter,
+    analyserPreFFT,
     analyserFFT,
+    analyserPreTime,
+    analyserPostTime,
     analyserL,
     analyserR,
     output,

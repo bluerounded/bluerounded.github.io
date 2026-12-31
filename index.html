@@ -702,6 +702,14 @@
               <canvas id="mix-wave-canvas" class="mix-wave-canvas" aria-label="Audio waveform"></canvas>
             </div>
 
+            <div class="mix-scope-wrap">
+              <canvas id="mix-scope-canvas" class="mix-scope-canvas" aria-label="Live audio oscilloscope"></canvas>
+              <div class="mix-scope-legend mono">
+                <span class="mix-leg-pre">Pre</span>
+                <span class="mix-leg-post">Post</span>
+              </div>
+            </div>
+
             <div id="mix-tracks-list" class="mix-tracks-list"></div>
           </section>
 
@@ -711,7 +719,12 @@
             <section class="mix-card">
               <div class="mix-card-head">
                 <span class="mix-card-title">EQ</span>
-                <span id="mix-eq-readout" class="mix-eq-readout mono">Drag nodes · Wheel Q · Dbl-click reset</span>
+                <span id="mix-fx-status" class="mix-fx-pill mono">FX</span>
+                <div class="mix-eq-legend mono">
+                  <span class="mix-leg-pre">Pre</span>
+                  <span class="mix-leg-post">Post</span>
+                </div>
+                <span id="mix-eq-readout" class="mix-eq-readout mono">Drag · Wheel Q · Dbl-click</span>
                 <input id="mix-eq-enabled" class="switch-input" type="checkbox" checked aria-label="EQ enabled" />
               </div>
               <canvas id="mix-eq-canvas" class="mix-eq-canvas" aria-label="5-band EQ curve"></canvas>
