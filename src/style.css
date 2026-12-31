@@ -1337,8 +1337,25 @@ input[type='range']:disabled {
 }
 
 @media (max-width: 640px) {
+  .topbar {
+    padding: 8px 10px;
+  }
+
+  .topbar-left,
   .topbar-actions {
-    margin-left: auto;
+    flex-wrap: wrap;
+    min-width: 0;
+    gap: 6px;
+  }
+
+  .topbar-actions {
+    margin-left: 0;
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .mode-tab {
+    padding: 0 10px;
   }
 
   .sf-pill {

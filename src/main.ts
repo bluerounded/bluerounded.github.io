@@ -1,3 +1,4 @@
+import './polyfills';
 import './style.css';
 import { AudioPlayer } from './audioPlayer';
 import { EngineBridge } from './engine';
@@ -12,9 +13,9 @@ import {
   type ThemeId,
 } from './types/models';
 import { renderPartsList } from './ui/controls';
-import { createConvertTab } from './ui/convertTab';
+import type { ConvertTabController } from './ui/convertTab';
 import { createExportModal } from './ui/exportModal';
-import { createMixTab } from './ui/mixTab';
+import type { MixTabController } from './ui/mixTab';
 
 const bridge = new EngineBridge();
 
@@ -521,8 +522,10 @@ function wireEvents(): void {
   const mixWorkspace = document.getElementById('workspace-mix')!;
   const videoOnlyEls = Array.from(document.querySelectorAll<HTMLElement>('[data-video-only]'));
 
-  let convertTab: ReturnType<typeof createConvertTab> | null = null;
-  let mixTab: ReturnType<typeof createMixTab> | null = null;
+  let convertTab: ConvertTabController | null = null;
+  let convertTabLoading: Promise<void> | null = null;
+  let mixTab: MixTabController | null = null;
+  let mixTabLoading: Promise<void> | null = null;
   const switchMode = (mode: 'video' | 'convert' | 'mix') => {
     activeMode = mode;
     const isVideo = mode === 'video';
@@ -543,20 +546,43 @@ function wireEvents(): void {
       player.pause();
       syncPlayButton();
     }
-    if (isConvert && !convertTab) {
-      convertTab = createConvertTab({
-        showToast,
-        onSendToVideo: (msczBytes, filename) => {
-          switchMode('video');
-          void loadScoreBytes(msczBytes, filename);
-        },
-      });
-    }
-    if (isMix && !mixTab) {
-      mixTab = createMixTab({ showToast });
-    }
     convertTab?.setActive(isConvert);
     mixTab?.setActive(isMix);
+
+    if (isConvert && !convertTab && !convertTabLoading) {
+      convertTabLoading = import('./ui/convertTab')
+        .then(({ createConvertTab }) => {
+          convertTab = createConvertTab({
+            showToast,
+            onSendToVideo: (msczBytes, filename) => {
+              switchMode('video');
+              void loadScoreBytes(msczBytes, filename);
+            },
+          });
+          convertTab.setActive(activeMode === 'convert');
+        })
+        .catch((err) => {
+          console.error('Convert tab failed to load:', err);
+          showToast('Convert module error', 4000);
+        })
+        .finally(() => {
+          convertTabLoading = null;
+        });
+    }
+    if (isMix && !mixTab && !mixTabLoading) {
+      mixTabLoading = import('./ui/mixTab')
+        .then(({ createMixTab }) => {
+          mixTab = createMixTab({ showToast });
+          mixTab.setActive(activeMode === 'mix');
+        })
+        .catch((err) => {
+          console.error('Mix tab failed to load:', err);
+          showToast('Mix module error', 4000);
+        })
+        .finally(() => {
+          mixTabLoading = null;
+        });
+    }
   };
 
   document.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
