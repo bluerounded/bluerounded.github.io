@@ -1251,7 +1251,7 @@ export function createMixTab(opts: {
         gainDb: 0,
         pan: 0,
         offsetSec: 0,
-        muted: !info.hasOriginalAudio,
+        muted: info.audioTracks.length === 0,
         solo: false,
         isVideoTrack: true,
       };
@@ -1359,23 +1359,170 @@ export function createMixTab(opts: {
     expError.hidden = view !== 'error';
   }
 
+  function normalizeExportSampleRate(rawSr: number): number {
+    return rawSr === 44100 || rawSr === 48000 ? rawSr : 48000;
+  }
+
+  async function captureMixedAudioViaLiveGraph(
+    durationSec: number,
+    signal: AbortSignal,
+    onProgress: (pct: number, stage: string) => void
+  ): Promise<AudioBuffer | null> {
+    if (!videoInfo) return null;
+    const ctx = await ensureAudioContext();
+    if (!graph) return null;
+    const routed = ensureMediaElementRouting(ctx, graph);
+    if (!routed || !mediaElGain || !mediaElPan) return null;
+
+    const sr = ctx.sampleRate;
+    const targetFrames = Math.max(1, Math.ceil(Math.max(0.05, durationSec) * sr));
+    const leftChunks: Float32Array[] = [];
+    const rightChunks: Float32Array[] = [];
+    let capturedFrames = 0;
+
+    // Disconnect speakers during capture and pull samples through a silent sink
+    try { graph.output.disconnect(ctx.destination); } catch { /* ignore */ }
+    const captureNode = ctx.createScriptProcessor(4096, 2, 2);
+    const silentSink = ctx.createGain();
+    silentSink.gain.value = 0;
+    graph.output.connect(captureNode);
+    captureNode.connect(silentSink);
+    silentSink.connect(ctx.destination);
+
+    captureNode.onaudioprocess = (ev) => {
+      if (capturedFrames >= targetFrames) return;
+      const inL = ev.inputBuffer.getChannelData(0);
+      const inR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
+      const remain = targetFrames - capturedFrames;
+      const take = Math.min(remain, inL.length);
+      leftChunks.push(new Float32Array(inL.subarray(0, take)));
+      rightChunks.push(new Float32Array(inR.subarray(0, take)));
+      capturedFrames += take;
+    };
+
+    const tempSources: AudioBufferSourceNode[] = [];
+    const prevMuted = videoEl.muted;
+    const prevVol = videoEl.volume;
+
+    try {
+      applyMixerState(graph, ctx, state, true);
+      scheduleLiveFade(ctx, graph, 0);
+
+      const anySolo = layers.some((l) => l.solo);
+      const mainLayer = layers.find((l) => l.isVideoTrack);
+      const mainAudible = mainLayer ? (anySolo ? mainLayer.solo : !mainLayer.muted) : false;
+      mediaElGain.gain.value = mainAudible ? dbToLinear(mainLayer!.gainDb) : 0;
+      mediaElPan.pan.value = mainLayer ? Math.max(-1, Math.min(1, mainLayer.pan)) : 0;
+      videoEl.muted = false;
+      videoEl.volume = 1;
+
+      if (videoEl.readyState < 2) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            videoEl.removeEventListener('canplay', done);
+            videoEl.removeEventListener('error', done);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = window.setTimeout(done, 2500);
+          videoEl.addEventListener('canplay', done, { once: true });
+          videoEl.addEventListener('error', done, { once: true });
+        });
+      }
+
+      videoEl.currentTime = 0;
+      const now = ctx.currentTime;
+      for (const layer of layers) {
+        if (layer.isVideoTrack) continue;
+        const audible = anySolo ? layer.solo : !layer.muted;
+        if (!audible) continue;
+        const src = ctx.createBufferSource();
+        src.buffer = layer.buffer;
+        const g = ctx.createGain();
+        g.gain.value = dbToLinear(layer.gainDb);
+        const p = ctx.createStereoPanner();
+        p.pan.value = Math.max(-1, Math.min(1, layer.pan));
+        src.connect(g);
+        g.connect(p);
+        p.connect(graph.input);
+        if (layer.offsetSec >= 0) {
+          src.start(now + layer.offsetSec, 0);
+        } else if (-layer.offsetSec < layer.buffer.duration) {
+          src.start(now, -layer.offsetSec);
+        }
+        tempSources.push(src);
+      }
+
+      await videoEl.play();
+      const maxWaitMs = (durationSec + 1.5) * 1000;
+      const t0 = performance.now();
+      while (capturedFrames < targetFrames && !videoEl.ended && performance.now() - t0 < maxWaitMs) {
+        signal.throwIfAborted();
+        const pct = Math.min(62, 6 + Math.round((capturedFrames / targetFrames) * 56));
+        onProgress(pct, `Capturing audio ${Math.round((capturedFrames / targetFrames) * 100)}%…`);
+        await new Promise<void>((r) => window.setTimeout(r, 90));
+      }
+
+      const out = new AudioBuffer({ length: targetFrames, numberOfChannels: 2, sampleRate: sr });
+      const outL = out.getChannelData(0);
+      const outR = out.getChannelData(1);
+      let pos = 0;
+      for (let i = 0; i < leftChunks.length && pos < targetFrames; i++) {
+        outL.set(leftChunks[i], pos);
+        outR.set(rightChunks[i], pos);
+        pos += leftChunks[i].length;
+      }
+      return out;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      console.warn('Live audio capture failed:', err);
+      return null;
+    } finally {
+      for (const s of tempSources) {
+        try { s.stop(); s.disconnect(); } catch { /* ignore */ }
+      }
+      videoEl.pause();
+      videoEl.muted = prevMuted;
+      videoEl.volume = prevVol;
+      if (mediaElGain) mediaElGain.gain.value = 0;
+      captureNode.onaudioprocess = null;
+      try { graph.output.disconnect(captureNode); } catch { /* ignore */ }
+      try { captureNode.disconnect(); } catch { /* ignore */ }
+      try { silentSink.disconnect(); } catch { /* ignore */ }
+      try { graph.output.connect(ctx.destination); } catch { /* ignore */ }
+    }
+  }
+
   async function openExportModal(): Promise<void> {
     if (!videoInfo) return;
     pausePlayback();
     const fmt = formatSelect.value as MixExportFormat;
     const pref = codecSelect.value as MixAudioCodecPref;
-    const sr = layers[0]?.buffer.sampleRate || 48000;
+    const sr = normalizeExportSampleRate(layers[0]?.buffer.sampleRate || 48000);
+    const anySolo = layers.some((l) => l.solo);
+    const mainLayer = layers.find((l) => l.isVideoTrack);
+    const mainAudible = mainLayer ? (anySolo ? mainLayer.solo : !mainLayer.muted) : false;
+    const hasAudibleExt = layers.some((l) => !l.isVideoTrack && (anySolo ? l.solo : !l.muted));
+    const needsFallback =
+      !videoInfo.hasOriginalAudio && videoInfo.audioTracks.length > 0 && mainAudible;
+    const copyDirect = needsFallback && fmt !== 'wav' && state.bypass && !hasAudibleExt;
 
     expSpecFmt.textContent = fmt.toUpperCase();
     expSpecVid.textContent = fmt === 'wav' ? 'Audio only' : `${(videoInfo.videoCodec ?? 'video').toUpperCase()} copy`;
     expSpecDur.textContent = fmtTime(totalDuration());
 
     if (fmt === 'wav') {
-      expSpecAud.textContent = 'PCM 16-bit';
+      expSpecAud.textContent = needsFallback ? 'PCM 16-bit (live)' : 'PCM 16-bit';
+    } else if (copyDirect) {
+      const tr = videoInfo.audioTracks[videoInfo.selectedAudioTrackIndex];
+      expSpecAud.textContent = `${(tr?.codec ?? 'audio').toUpperCase()} copy`;
     } else {
       try {
         const chosen = await chooseOutputAudioCodec(fmt, pref, sr, 2);
-        expSpecAud.textContent = chosen.label;
+        let label = chosen.label;
+        if (fmt === 'mp4' && chosen.isPcm) label += ' (try MOV)';
+        if (needsFallback) label += ' (live)';
+        expSpecAud.textContent = label;
       } catch (e) {
         expSpecAud.textContent = 'Unavailable';
         expErrMsg.textContent = e instanceof Error ? e.message : String(e);
@@ -1393,16 +1540,60 @@ export function createMixTab(opts: {
     if (!videoInfo) return;
     const fmt = formatSelect.value as MixExportFormat;
     const pref = codecSelect.value as MixAudioCodecPref;
-    const sr = layers[0]?.buffer.sampleRate || 48000;
+    const dur = totalDuration();
+    const sr = normalizeExportSampleRate(layers[0]?.buffer.sampleRate || 48000);
+    const anySolo = layers.some((l) => l.solo);
+    const mainLayer = layers.find((l) => l.isVideoTrack);
+    const mainAudible = mainLayer ? (anySolo ? mainLayer.solo : !mainLayer.muted) : false;
+    const hasAudibleExt = layers.some((l) => !l.isVideoTrack && (anySolo ? l.solo : !l.muted));
+    const needsFallback =
+      !videoInfo.hasOriginalAudio && videoInfo.audioTracks.length > 0 && mainAudible;
 
     exportAbort = new AbortController();
     expFill.style.width = '4%';
     expPct.textContent = '4%';
-    expStage.textContent = 'Mixing audio…';
+    expStage.textContent = needsFallback ? 'Preparing audio…' : 'Mixing audio…';
     showExportView('progress');
 
     try {
-      const mixed = await renderMixedAudioOffline(layers, totalDuration(), sr, state);
+      let mixed: AudioBuffer;
+      let copyOriginalAudioTrackIndex: number | undefined;
+
+      if (needsFallback && fmt !== 'wav' && state.bypass && !hasAudibleExt) {
+        mixed = new AudioBuffer({ length: Math.max(1, Math.round(dur * sr)), numberOfChannels: 2, sampleRate: sr });
+        copyOriginalAudioTrackIndex = videoInfo.selectedAudioTrackIndex;
+      } else if (needsFallback) {
+        const captured = await captureMixedAudioViaLiveGraph(dur, exportAbort.signal, (pct, stage) => {
+          expFill.style.width = `${pct}%`;
+          expPct.textContent = `${pct}%`;
+          expStage.textContent = stage;
+        });
+        exportAbort.signal.throwIfAborted();
+        if (captured && findBufferPeak(captured) >= 1e-5) {
+          mixed = captured;
+        } else if (fmt !== 'wav' && !hasAudibleExt) {
+          mixed = new AudioBuffer({ length: Math.max(1, Math.round(dur * sr)), numberOfChannels: 2, sampleRate: sr });
+          copyOriginalAudioTrackIndex = videoInfo.selectedAudioTrackIndex;
+          opts.showToast('Copying original audio track (live capture was silent)', 3800);
+        } else {
+          mixed = captured ?? new AudioBuffer({ length: Math.max(1, Math.round(dur * sr)), numberOfChannels: 2, sampleRate: sr });
+          opts.showToast('Source audio could not be decoded in this browser', 4000);
+        }
+      } else {
+        mixed = await renderMixedAudioOffline(layers, dur, sr, state);
+        if (
+          fmt !== 'wav' &&
+          mainAudible &&
+          !hasAudibleExt &&
+          videoInfo.audioTracks.length > 0 &&
+          findBufferPeak(mainLayer!.buffer) < 1e-5 &&
+          findBufferPeak(mixed) < 1e-5
+        ) {
+          copyOriginalAudioTrackIndex = videoInfo.selectedAudioTrackIndex;
+          opts.showToast('Copying original audio track (decoded buffer was silent)', 3800);
+        }
+      }
+
       exportAbort.signal.throwIfAborted();
 
       const res = await exportVideoWithMixedAudio({
@@ -1410,6 +1601,7 @@ export function createMixTab(opts: {
         mixedBuffer: mixed,
         format: fmt,
         audioCodecPref: pref,
+        copyOriginalAudioTrackIndex,
         signal: exportAbort.signal,
         onProgress: (pct, stage) => {
           expFill.style.width = `${pct}%`;

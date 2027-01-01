@@ -4,6 +4,7 @@ import {
   AudioBufferSource,
   BlobSource,
   BufferTarget,
+  EncodedAudioPacketSource,
   EncodedPacketSink,
   EncodedVideoPacketSource,
   Input,
@@ -266,8 +267,11 @@ export async function chooseOutputAudioCodec(
 
   if (format === 'webm') {
     candidates.push('opus');
+  } else if (format === 'mp4') {
+    // MP4: prefer AAC, then Opus (ipcm PCM in MP4 fails/stalls in Chrome, Safari, iOS Photos, and QuickTime)
+    candidates.push('aac', 'opus', 'pcm-s16');
   } else {
-    // MOV and MP4: prefer AAC when browser WebCodecs can encode it, otherwise lossless universal PCM
+    // MOV: prefer AAC when WebCodecs can encode it, otherwise universal QuickTime PCM (sowt)
     candidates.push('aac', 'pcm-s16', 'opus');
   }
 
@@ -332,10 +336,11 @@ export async function exportVideoWithMixedAudio(opts: {
   mixedBuffer: AudioBuffer;
   format: MixExportFormat;
   audioCodecPref: MixAudioCodecPref;
+  copyOriginalAudioTrackIndex?: number;
   onProgress?: (pct: number, stage: string) => void;
   signal?: AbortSignal;
 }): Promise<ExportVideoAudioResult> {
-  const { sourceFile, mixedBuffer, format, audioCodecPref, onProgress, signal } = opts;
+  const { sourceFile, mixedBuffer, format, audioCodecPref, copyOriginalAudioTrackIndex, onProgress, signal } = opts;
   const baseName = sourceFile.name.replace(/\.[^.]+$/, '') || 'mixed-video';
 
   if (format === 'wav') {
@@ -380,12 +385,34 @@ export async function exportVideoWithMixedAudio(opts: {
       );
     }
 
-    const chosenAudio = await chooseOutputAudioCodec(
-      format,
-      audioCodecPref,
-      mixedBuffer.sampleRate,
-      mixedBuffer.numberOfChannels
-    );
+    const audioTracks = await input.getAudioTracks();
+    const rawCopyTrack =
+      copyOriginalAudioTrackIndex !== undefined && audioTracks[copyOriginalAudioTrackIndex]
+        ? audioTracks[copyOriginalAudioTrackIndex]
+        : null;
+    const supportedAudio = outFormat.getSupportedAudioCodecs();
+    const copyAudioTrack =
+      rawCopyTrack && rawCopyTrack.codec && supportedAudio.includes(rawCopyTrack.codec as AudioCodec)
+        ? rawCopyTrack
+        : null;
+    if (copyOriginalAudioTrackIndex !== undefined && rawCopyTrack && !copyAudioTrack) {
+      throw new Error(
+        `Original audio codec "${rawCopyTrack.codec ?? 'unknown'}" cannot be copied into .${format} — switch Format to MOV`
+      );
+    }
+
+    const chosenAudio = copyAudioTrack
+      ? {
+          codec: copyAudioTrack.codec as AudioCodec,
+          label: `${(copyAudioTrack.codec ?? 'audio').toUpperCase()} copy`,
+          isPcm: false,
+        }
+      : await chooseOutputAudioCodec(
+          format,
+          audioCodecPref,
+          mixedBuffer.sampleRate,
+          mixedBuffer.numberOfChannels
+        );
 
     const target = new BufferTarget();
     const output = new Output({
@@ -406,16 +433,21 @@ export async function exportVideoWithMixedAudio(opts: {
         : {}),
     });
 
-    const audioSource = new AudioBufferSource(
-      chosenAudio.isPcm
-        ? { codec: chosenAudio.codec }
-        : {
-            codec: chosenAudio.codec,
-            quality: new Quality('high'),
-          }
-    );
-    output.addAudioTrack(audioSource, {
-      languageCode: 'und',
+    const copyAudioSource = copyAudioTrack
+      ? new EncodedAudioPacketSource(copyAudioTrack.codec as AudioCodec)
+      : null;
+    const encodedAudioSource = copyAudioTrack
+      ? null
+      : new AudioBufferSource(
+          chosenAudio.isPcm
+            ? { codec: chosenAudio.codec }
+            : {
+                codec: chosenAudio.codec,
+                quality: new Quality('high'),
+              }
+        );
+    output.addAudioTrack((copyAudioSource ?? encodedAudioSource)!, {
+      languageCode: copyAudioTrack?.languageCode || 'und',
     });
 
     await output.start();
@@ -444,19 +476,37 @@ export async function exportVideoWithMixedAudio(opts: {
     }
     videoSource.close();
 
-    // 2. Encode and mux the mixed AudioBuffer in 2-second chunks
-    onProgress?.(70, `Encoding ${chosenAudio.label}…`);
-    const chunkFrames = mixedBuffer.sampleRate * 2;
-    const totalFrames = mixedBuffer.length;
-    for (let pos = 0; pos < totalFrames; pos += chunkFrames) {
-      signal?.throwIfAborted();
-      const end = Math.min(totalFrames, pos + chunkFrames);
-      const slice = pos === 0 && end === totalFrames ? mixedBuffer : sliceAudioBuffer(mixedBuffer, pos, end);
-      await audioSource.add(slice);
-      const pct = 70 + Math.min(25, Math.round((end / totalFrames) * 25));
-      onProgress?.(pct, `Encoding ${chosenAudio.label}…`);
+    // 2. Copy original encoded audio packets OR encode & mux the mixed AudioBuffer
+    if (copyAudioTrack && copyAudioSource) {
+      onProgress?.(70, `Copying ${chosenAudio.label}…`);
+      const audioDecCfg = await copyAudioTrack.getDecoderConfig();
+      const audioPacketSink = new EncodedPacketSink(copyAudioTrack);
+      let isFirstAudio = true;
+      for await (const packet of audioPacketSink.packets()) {
+        signal?.throwIfAborted();
+        if (isFirstAudio) {
+          await copyAudioSource.add(packet, audioDecCfg ? { decoderConfig: audioDecCfg } : undefined);
+          isFirstAudio = false;
+        } else {
+          await copyAudioSource.add(packet);
+        }
+      }
+      copyAudioSource.close();
+      onProgress?.(95, `Copying ${chosenAudio.label}…`);
+    } else if (encodedAudioSource) {
+      onProgress?.(70, `Encoding ${chosenAudio.label}…`);
+      const chunkFrames = mixedBuffer.sampleRate * 2;
+      const totalFrames = mixedBuffer.length;
+      for (let pos = 0; pos < totalFrames; pos += chunkFrames) {
+        signal?.throwIfAborted();
+        const end = Math.min(totalFrames, pos + chunkFrames);
+        const slice = pos === 0 && end === totalFrames ? mixedBuffer : sliceAudioBuffer(mixedBuffer, pos, end);
+        await encodedAudioSource.add(slice);
+        const pct = 70 + Math.min(25, Math.round((end / totalFrames) * 25));
+        onProgress?.(pct, `Encoding ${chosenAudio.label}…`);
+      }
+      encodedAudioSource.close();
     }
-    audioSource.close();
 
     onProgress?.(97, 'Finalizing…');
     await output.finalize();
