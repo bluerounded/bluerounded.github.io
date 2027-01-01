@@ -1430,7 +1430,7 @@ export function createMixTab(opts: {
         });
       }
 
-      videoEl.currentTime = 0;
+      if (videoEl.currentTime > 0.05) videoEl.currentTime = 0;
       const now = ctx.currentTime;
       for (const layer of layers) {
         if (layer.isVideoTrack) continue;
@@ -1493,6 +1493,20 @@ export function createMixTab(opts: {
     }
   }
 
+  function isNeutralMixState(s: MixerState, mainLayer: AudioLayer | undefined): boolean {
+    if (s.bypass) return true;
+    if (Math.abs(s.inputGainDb) > 0.05 || Math.abs(s.masterGainDb) > 0.05) return false;
+    if (Math.abs(s.pan) > 0.01 || Math.abs(s.stereoWidth - 1) > 0.01 || s.phaseInvert) return false;
+    if (s.hpfFreq > 21 || s.lpfFreq < 19900 || s.gateThresholdDb > -69) return false;
+    if (s.fadeInSec > 0.01 || s.fadeOutSec > 0.01) return false;
+    if (s.eqEnabled && s.eq.some((b) => Math.abs(b.gainDb) > 0.05)) return false;
+    if (s.compEnabled || s.reverbEnabled || s.delayEnabled) return false;
+    if (mainLayer && (Math.abs(mainLayer.gainDb) > 0.05 || Math.abs(mainLayer.pan) > 0.01 || Math.abs(mainLayer.offsetSec) > 0.005)) {
+      return false;
+    }
+    return true;
+  }
+
   async function openExportModal(): Promise<void> {
     if (!videoInfo) return;
     pausePlayback();
@@ -1505,14 +1519,14 @@ export function createMixTab(opts: {
     const hasAudibleExt = layers.some((l) => !l.isVideoTrack && (anySolo ? l.solo : !l.muted));
     const needsFallback =
       !videoInfo.hasOriginalAudio && videoInfo.audioTracks.length > 0 && mainAudible;
-    const copyDirect = needsFallback && fmt !== 'wav' && state.bypass && !hasAudibleExt;
+    const copyDirect = needsFallback && fmt !== 'wav' && !hasAudibleExt && isNeutralMixState(state, mainLayer);
 
     expSpecFmt.textContent = fmt.toUpperCase();
     expSpecVid.textContent = fmt === 'wav' ? 'Audio only' : `${(videoInfo.videoCodec ?? 'video').toUpperCase()} copy`;
     expSpecDur.textContent = fmtTime(totalDuration());
 
     if (fmt === 'wav') {
-      expSpecAud.textContent = needsFallback ? 'PCM 16-bit (live)' : 'PCM 16-bit';
+      expSpecAud.textContent = needsFallback ? 'PCM 16-bit (1× live)' : 'PCM 16-bit';
     } else if (copyDirect) {
       const tr = videoInfo.audioTracks[videoInfo.selectedAudioTrackIndex];
       expSpecAud.textContent = `${(tr?.codec ?? 'audio').toUpperCase()} copy`;
@@ -1521,7 +1535,7 @@ export function createMixTab(opts: {
         const chosen = await chooseOutputAudioCodec(fmt, pref, sr, 2);
         let label = chosen.label;
         if (fmt === 'mp4' && chosen.isPcm) label += ' (try MOV)';
-        if (needsFallback) label += ' (live)';
+        if (needsFallback) label += ' (1× live)';
         expSpecAud.textContent = label;
       } catch (e) {
         expSpecAud.textContent = 'Unavailable';
@@ -1548,18 +1562,19 @@ export function createMixTab(opts: {
     const hasAudibleExt = layers.some((l) => !l.isVideoTrack && (anySolo ? l.solo : !l.muted));
     const needsFallback =
       !videoInfo.hasOriginalAudio && videoInfo.audioTracks.length > 0 && mainAudible;
+    const copyDirect = needsFallback && fmt !== 'wav' && !hasAudibleExt && isNeutralMixState(state, mainLayer);
 
     exportAbort = new AbortController();
     expFill.style.width = '4%';
     expPct.textContent = '4%';
-    expStage.textContent = needsFallback ? 'Preparing audio…' : 'Mixing audio…';
+    expStage.textContent = copyDirect ? 'Copying audio…' : needsFallback ? 'Capturing audio (1×)…' : 'Mixing audio…';
     showExportView('progress');
 
     try {
       let mixed: AudioBuffer;
       let copyOriginalAudioTrackIndex: number | undefined;
 
-      if (needsFallback && fmt !== 'wav' && state.bypass && !hasAudibleExt) {
+      if (copyDirect) {
         mixed = new AudioBuffer({ length: Math.max(1, Math.round(dur * sr)), numberOfChannels: 2, sampleRate: sr });
         copyOriginalAudioTrackIndex = videoInfo.selectedAudioTrackIndex;
       } else if (needsFallback) {

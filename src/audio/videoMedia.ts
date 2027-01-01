@@ -1,5 +1,6 @@
 import {
   ALL_FORMATS,
+  AdtsOutputFormat,
   AudioBufferSink,
   AudioBufferSource,
   BlobSource,
@@ -7,15 +8,20 @@ import {
   EncodedAudioPacketSource,
   EncodedPacketSink,
   EncodedVideoPacketSource,
+  FlacOutputFormat,
   Input,
   MovOutputFormat,
+  Mp3OutputFormat,
   Mp4OutputFormat,
+  OggOutputFormat,
   Output,
   Quality,
+  WavOutputFormat,
   WebMOutputFormat,
   canEncodeAudio,
   type AudioCodec,
   type InputAudioTrack,
+  type OutputFormat,
   type VideoCodec,
 } from 'mediabunny';
 
@@ -128,6 +134,150 @@ async function decodeFallbackWithWebAudio(file: File): Promise<AudioBuffer> {
   }
 }
 
+async function decodePcmPacketsDirectly(track: InputAudioTrack): Promise<AudioBuffer | null> {
+  const codec = track.codec;
+  if (!codec || !codec.startsWith('pcm-')) return null;
+
+  const isBe = codec.endsWith('be');
+  const base = isBe ? codec.slice(0, -2) : codec;
+  const bytesPerSample =
+    base === 'pcm-s8' || base === 'pcm-u8' ? 1
+      : base === 'pcm-s16' ? 2
+        : base === 'pcm-s24' ? 3
+          : base === 'pcm-s32' || base === 'pcm-f32' ? 4
+            : base === 'pcm-f64' ? 8
+              : 0;
+  if (bytesPerSample === 0) return null;
+
+  const sr = track.sampleRate || 48000;
+  const srcCh = Math.max(1, track.numberOfChannels || 1);
+  const outCh = Math.min(2, srcCh);
+  const frameBytes = srcCh * bytesPerSample;
+
+  const packets: Uint8Array[] = [];
+  let totalFrames = 0;
+  const sink = new EncodedPacketSink(track);
+  for await (const pkt of sink.packets()) {
+    if (!pkt.data || pkt.data.byteLength < frameBytes) continue;
+    packets.push(pkt.data);
+    totalFrames += Math.floor(pkt.data.byteLength / frameBytes);
+  }
+  if (totalFrames === 0) return null;
+
+  const out = new AudioBuffer({ length: totalFrames, numberOfChannels: outCh, sampleRate: sr });
+  const ch0 = out.getChannelData(0);
+  const ch1 = outCh > 1 ? out.getChannelData(1) : null;
+
+  const readSample = (dv: DataView, off: number): number => {
+    switch (base) {
+      case 'pcm-s8': return dv.getInt8(off) / 128;
+      case 'pcm-u8': return (dv.getUint8(off) - 128) / 128;
+      case 'pcm-s16': return dv.getInt16(off, !isBe) / 32768;
+      case 'pcm-s24': {
+        const b0 = dv.getUint8(off);
+        const b1 = dv.getUint8(off + 1);
+        const b2 = dv.getUint8(off + 2);
+        let v = isBe ? (b0 << 16) | (b1 << 8) | b2 : b0 | (b1 << 8) | (b2 << 16);
+        if (v & 0x800000) v |= 0xff000000;
+        return v / 8388608;
+      }
+      case 'pcm-s32': return dv.getInt32(off, !isBe) / 2147483648;
+      case 'pcm-f32': return dv.getFloat32(off, !isBe);
+      case 'pcm-f64': return dv.getFloat64(off, !isBe);
+      default: return 0;
+    }
+  };
+
+  let cursor = 0;
+  for (const data of packets) {
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const frames = Math.floor(data.byteLength / frameBytes);
+    for (let i = 0; i < frames; i++) {
+      const fOff = i * frameBytes;
+      const s0 = readSample(dv, fOff);
+      ch0[cursor] = Number.isFinite(s0) ? s0 : 0;
+      if (ch1) {
+        const s1 = srcCh > 1 ? readSample(dv, fOff + bytesPerSample) : s0;
+        ch1[cursor] = Number.isFinite(s1) ? s1 : 0;
+      }
+      cursor++;
+    }
+  }
+  return out;
+}
+
+async function remuxAndDecodeAudioWithWebAudio(
+  track: InputAudioTrack,
+  onProgress?: (pct: number, label: string) => void
+): Promise<AudioBuffer> {
+  const codec = track.codec;
+  if (!codec) throw new Error('Audio track has no codec');
+
+  const candidates: Array<{ make: () => OutputFormat; label: string }> = [];
+  if (codec === 'aac') {
+    candidates.push(
+      { make: () => new Mp4OutputFormat({ fastStart: 'in-memory' }), label: 'M4A' },
+      { make: () => new AdtsOutputFormat(), label: 'ADTS' }
+    );
+  } else if (codec === 'mp3') {
+    candidates.push(
+      { make: () => new Mp3OutputFormat(), label: 'MP3' },
+      { make: () => new Mp4OutputFormat({ fastStart: 'in-memory' }), label: 'MP4' }
+    );
+  } else if (codec === 'flac') {
+    candidates.push(
+      { make: () => new FlacOutputFormat(), label: 'FLAC' },
+      { make: () => new Mp4OutputFormat({ fastStart: 'in-memory' }), label: 'MP4' }
+    );
+  } else if (codec === 'opus' || codec === 'vorbis') {
+    candidates.push(
+      { make: () => new OggOutputFormat(), label: 'OGG' },
+      { make: () => new Mp4OutputFormat({ fastStart: 'in-memory' }), label: 'MP4' }
+    );
+  } else {
+    candidates.push(
+      { make: () => new WavOutputFormat(), label: 'WAV' },
+      { make: () => new Mp4OutputFormat({ fastStart: 'in-memory' }), label: 'MP4' }
+    );
+  }
+
+  let lastErr: unknown;
+  for (const cand of candidates) {
+    const outFormat = cand.make();
+    if (!outFormat.getSupportedAudioCodecs().includes(codec as AudioCodec)) continue;
+    try {
+      onProgress?.(55, `Fast decoding (${cand.label})…`);
+      const target = new BufferTarget();
+      const output = new Output({ format: outFormat, target });
+      const src = new EncodedAudioPacketSource(codec as AudioCodec);
+      output.addAudioTrack(src, { languageCode: track.languageCode || 'und' });
+      await output.start();
+      const decCfg = await track.getDecoderConfig();
+      const sink = new EncodedPacketSink(track);
+      let first = true;
+      for await (const pkt of sink.packets()) {
+        await src.add(pkt, first && decCfg ? { decoderConfig: decCfg } : undefined);
+        first = false;
+      }
+      src.close();
+      await output.finalize();
+      if (!target.buffer || target.buffer.byteLength === 0) {
+        throw new Error(`Empty remuxed ${cand.label}`);
+      }
+      const ctx = new AudioContext();
+      try {
+        const decoded = await ctx.decodeAudioData(target.buffer.slice(0));
+        if (decoded && decoded.length > 0) return decoded;
+      } finally {
+        void ctx.close();
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error(`Fast remux decode failed for codec ${codec}`);
+}
+
 export async function importVideoFile(
   file: File,
   audioTrackIndex = 0,
@@ -171,34 +321,62 @@ export async function importVideoFile(
 
     if (rawAudioTracks.length > 0) {
       const targetTrack = rawAudioTracks[selectedIdx];
+      let decoded: AudioBuffer | null = null;
+      let firstErr: unknown = null;
+
+      // 1. Direct pure-JS PCM decoder (instant, zero WebCodecs required, supports LE & BE QuickTime PCM)
       try {
-        audioBuffer = await decodeTrackWithMediabunny(targetTrack, durationSec, onProgress);
-        if (findBufferPeak(audioBuffer) < 1e-5) {
-          try {
-            const fb = await decodeFallbackWithWebAudio(file);
-            if (findBufferPeak(fb) >= 1e-5) {
-              audioBuffer = fb;
-            }
-          } catch {
-            // keep original decoded buffer
-          }
-        }
-        hasOriginalAudio = true;
+        decoded = await decodePcmPacketsDirectly(targetTrack);
       } catch (err) {
-        onProgress?.(50, 'Trying fallback decoder…');
+        firstErr = err;
+      }
+
+      // 2. Mediabunny AudioBufferSink (WebCodecs fast decode)
+      if (!decoded) {
         try {
-          audioBuffer = await decodeFallbackWithWebAudio(file);
-          hasOriginalAudio = true;
-        } catch (fallbackErr) {
-          audioDecodeWarning = `Audio codec (${targetTrack.codec ?? 'unknown'}) unsupported — playing video audio directly`;
-          console.warn('Audio decode failed:', err, fallbackErr);
-          const sr = targetTrack.sampleRate || 48000;
-          audioBuffer = new AudioBuffer({
-            length: Math.max(1, Math.round(Math.max(0.1, durationSec) * sr)),
-            numberOfChannels: 2,
-            sampleRate: sr,
-          });
+          decoded = await decodeTrackWithMediabunny(targetTrack, durationSec, onProgress);
+        } catch (err) {
+          firstErr = firstErr ?? err;
         }
+      }
+
+      // 3. Remux audio-only track to tiny M4A/ADTS/WAV/OGG -> native browser decodeAudioData (50x-200x faster than 1x capture!)
+      if (!decoded || findBufferPeak(decoded) < 1e-5) {
+        try {
+          const remuxed = await remuxAndDecodeAudioWithWebAudio(targetTrack, onProgress);
+          if (!decoded || findBufferPeak(remuxed) >= 1e-5) {
+            decoded = remuxed;
+          }
+        } catch (err) {
+          firstErr = firstErr ?? err;
+        }
+      }
+
+      // 4. Last offline fallback: full file decodeAudioData (only for <= 150 MB files)
+      if ((!decoded || findBufferPeak(decoded) < 1e-5) && file.size <= 150 * 1024 * 1024) {
+        onProgress?.(78, 'Trying fallback decoder…');
+        try {
+          const fb = await decodeFallbackWithWebAudio(file);
+          if (!decoded || findBufferPeak(fb) >= 1e-5) {
+            decoded = fb;
+          }
+        } catch (err) {
+          firstErr = firstErr ?? err;
+        }
+      }
+
+      if (decoded) {
+        audioBuffer = decoded;
+        hasOriginalAudio = true;
+      } else {
+        audioDecodeWarning = `Audio codec (${targetTrack.codec ?? 'unknown'}) unsupported offline — live FX/copy fallback enabled`;
+        console.warn('Audio decode failed:', firstErr);
+        const sr = targetTrack.sampleRate || 48000;
+        audioBuffer = new AudioBuffer({
+          length: Math.max(1, Math.round(Math.max(0.1, durationSec) * sr)),
+          numberOfChannels: 2,
+          sampleRate: sr,
+        });
       }
     } else {
       audioBuffer = new AudioBuffer({
@@ -232,7 +410,7 @@ export async function importVideoFile(
 }
 
 export async function decodeExternalAudioFile(file: File): Promise<AudioBuffer> {
-  // Try mediabunny first (supports WAV, MP3, FLAC, OGG, M4A, MOV audio, etc.), fallback to Web Audio
+  // Try mediabunny / direct PCM / remux first, fallback to Web Audio
   try {
     const input = new Input({
       source: new BlobSource(file),
@@ -241,8 +419,14 @@ export async function decodeExternalAudioFile(file: File): Promise<AudioBuffer> 
     try {
       const track = await input.getPrimaryAudioTrack();
       if (track) {
+        const directPcm = await decodePcmPacketsDirectly(track).catch(() => null);
+        if (directPcm) return directPcm;
         const dur = await input.computeDuration();
-        return await decodeTrackWithMediabunny(track, dur);
+        try {
+          return await decodeTrackWithMediabunny(track, dur);
+        } catch {
+          return await remuxAndDecodeAudioWithWebAudio(track);
+        }
       }
     } finally {
       input.dispose();
